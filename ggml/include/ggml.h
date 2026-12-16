@@ -267,8 +267,20 @@ extern "C" {
         GGML_TYPE_TRL4    = 47,
         GGML_TYPE_TRL5    = 48,
         GGML_TYPE_TRL6    = 49,
+        // FITQ: Fewest-Instruction Trellis Quantization, frozen ids 50..60
+        GGML_TYPE_FTQ_T2        = 50,
+        GGML_TYPE_FTQ_T2P5      = 51,
+        GGML_TYPE_FTQ_T3        = 52,
+        GGML_TYPE_FTQ_T3P5      = 53,
+        GGML_TYPE_FTQ_T4        = 54,
+        GGML_TYPE_FTQ_T5        = 55,
+        GGML_TYPE_FTQ_T6        = 56,
+        GGML_TYPE_FTQ_PLAIN8    = 57,
+        GGML_TYPE_FTQ_INT8ROW   = 58,
+        GGML_TYPE_FTQ_PACKEDROW = 59,
+        GGML_TYPE_FTQ_EXPS      = 60,
         // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
-        // slots above upstream types; type_traits is sized to COUNT (146) with 50..141 unused.
+        // slots above upstream types; type_traits is sized to COUNT (146) with 61..141 unused.
         GGML_TYPE_PQ2_0 = 142,
         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
         GGML_TYPE_PQ1_0  = 144, // Prism-private Q1_0 codec at group 64
@@ -453,6 +465,10 @@ extern "C" {
 
         GGML_OP_TRELLIS,          // trellis fork: a coded linear (ggml_trellis_mul_mat)
         GGML_OP_TRELLIS_GET_ROWS, // trellis fork: rows of a coded embedding (ggml_trellis_get_rows)
+
+        GGML_OP_FITQ,             // FITQ: dense coded linear (ggml_fitq_mul_mat)
+        GGML_OP_FITQ_ID,          // FITQ: routed MoE expert bank linear (ggml_fitq_mul_mat_id)
+        GGML_OP_FITQ_GET_ROWS,    // FITQ: int8row/packedrow lookup (ggml_fitq_get_rows)
 
         GGML_OP_COUNT,
     };
@@ -1675,6 +1691,66 @@ extern "C" {
     GGML_API bool ggml_trellis_hadfull_slice(float * v, int64_t n, const int32_t * parts, int nparts, int shards, int r,
                                              bool inverse, const float * pre, const float * post, float * tmp);
     GGML_API int ggml_trellis_hadfull_m(int64_t len);
+
+    // FITQ 64-byte payload header (matches tqllm::FitqMat binary layout)
+    #define GGML_FITQ_MAGIC 0x51544946u // "FITQ"
+    #define GGML_FITQ_CODE_PLAIN8 7
+    struct ggml_fitq_mat {
+        uint32_t magic;
+        uint8_t  code;
+        uint8_t  rot_in_log2;
+        uint8_t  rot_out_log2;
+        uint8_t  flags;
+        uint32_t rows;
+        uint32_t cols;
+        uint32_t sign_bytes;
+        uint32_t row_scale_bytes;
+        uint32_t out_sign_bytes;
+        uint32_t stream_bytes;
+        uint32_t slot_bytes;
+        float    unit;
+        float    centre;
+        uint32_t reserved[5];
+    };
+
+    GGML_API bool ggml_is_fitq_type(enum ggml_type type);
+    GGML_API bool ggml_is_fitq_mat_type(enum ggml_type type);
+
+    GGML_API struct ggml_tensor * ggml_fitq_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * meta,
+            int32_t               rot_in_log2,
+            int32_t               rot_out_log2,
+            int32_t               sign_bytes);
+
+    GGML_API struct ggml_tensor * ggml_fitq_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * bank,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            int32_t               K,
+            int32_t               N);
+
+    GGML_API struct ggml_tensor * ggml_fitq_get_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * meta,
+            int32_t               K,
+            int32_t               code);
+
+    // FITQ host helpers (ggml-fitq.cpp)
+    GGML_API size_t ggml_fitq_ring_bytes(int code, size_t values);
+    GGML_API size_t ggml_fitq_row_stream_bytes(int code, size_t width);
+    GGML_API uint32_t ggml_fitq_tile_bytes(int code);
+    GGML_API float ggml_fitq_code_centre(int code);
+    GGML_API bool ggml_fitq_decode_ring(int code, const uint8_t * stream, size_t stream_bytes, uint8_t * values, size_t n_values);
+    GGML_API void ggml_fitq_fwht_f64(double * values, size_t n, size_t block);
+    GGML_API bool ggml_fitq_dequantize_mat(enum ggml_type type, const void * w_data, const void * meta_data, size_t meta_bytes, int64_t K, int64_t N, float * out);
+    GGML_API bool ggml_fitq_dequantize_slot(const void * slot_data, size_t slot_bytes, int64_t K, int64_t N, float * out);
+    GGML_API bool ggml_fitq_decode_row(enum ggml_type type, const void * w_data, const void * meta_data, size_t meta_bytes, int64_t K, int64_t N, int64_t row, float * out);
 
     GGML_API struct ggml_tensor * ggml_get_rows_back(
             struct ggml_context * ctx,

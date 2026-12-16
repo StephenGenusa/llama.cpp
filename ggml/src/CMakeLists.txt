@@ -201,6 +201,7 @@ add_library(ggml-base
             ggml-quants.c
             ggml-quants.h
             ggml-trellis.cpp
+            ggml-fitq.cpp
             gguf.cpp)
 
 set_target_properties(ggml-base PROPERTIES

@@ -7803,6 +7803,17 @@ class GGMLQuantizationType(IntEnum):
     TRL4    = 47
     TRL5    = 48
     TRL6    = 49
+    FTQ_T2        = 50
+    FTQ_T2P5      = 51
+    FTQ_T3        = 52
+    FTQ_T3P5      = 53
+    FTQ_T4        = 54
+    FTQ_T5        = 55
+    FTQ_T6        = 56
+    FTQ_PLAIN8    = 57
+    FTQ_INT8ROW   = 58
+    FTQ_PACKEDROW = 59
+    FTQ_EXPS      = 60
     PQ2_0   = 142
     PTQ1_0  = 143
     PQ1_0   = 144
@@ -8073,6 +8084,17 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.TRL4:    (16, 8),
     GGMLQuantizationType.TRL5:    (16, 10),
     GGMLQuantizationType.TRL6:    (16, 12),
+    GGMLQuantizationType.FTQ_T2:        (16, 4),
+    GGMLQuantizationType.FTQ_T2P5:      (16, 5),
+    GGMLQuantizationType.FTQ_T3:        (16, 6),
+    GGMLQuantizationType.FTQ_T3P5:      (16, 7),
+    GGMLQuantizationType.FTQ_T4:        (16, 8),
+    GGMLQuantizationType.FTQ_T5:        (16, 10),
+    GGMLQuantizationType.FTQ_T6:        (16, 12),
+    GGMLQuantizationType.FTQ_PLAIN8:    (16, 16),
+    GGMLQuantizationType.FTQ_INT8ROW:   (1, 1),
+    GGMLQuantizationType.FTQ_PACKEDROW: (1, 1),
+    GGMLQuantizationType.FTQ_EXPS:      (1, 1),
     GGMLQuantizationType.PQ2_0:   (128, 2 + 32),
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
     GGMLQuantizationType.PQ1_0:   (64, 2 + 8),

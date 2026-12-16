@@ -999,6 +999,17 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_TRL4] = { .type_name = "trl4", .blck_size = 16, .type_size = 8, .is_quantized = true },
     [GGML_TYPE_TRL5] = { .type_name = "trl5", .blck_size = 16, .type_size = 10, .is_quantized = true },
     [GGML_TYPE_TRL6] = { .type_name = "trl6", .blck_size = 16, .type_size = 12, .is_quantized = true },
+    [GGML_TYPE_FTQ_T2]        = { .type_name = "ftq_t2",        .blck_size = 16, .type_size = 4,  .is_quantized = true },
+    [GGML_TYPE_FTQ_T2P5]      = { .type_name = "ftq_t2p5",      .blck_size = 16, .type_size = 5,  .is_quantized = true },
+    [GGML_TYPE_FTQ_T3]        = { .type_name = "ftq_t3",        .blck_size = 16, .type_size = 6,  .is_quantized = true },
+    [GGML_TYPE_FTQ_T3P5]      = { .type_name = "ftq_t3p5",      .blck_size = 16, .type_size = 7,  .is_quantized = true },
+    [GGML_TYPE_FTQ_T4]        = { .type_name = "ftq_t4",        .blck_size = 16, .type_size = 8,  .is_quantized = true },
+    [GGML_TYPE_FTQ_T5]        = { .type_name = "ftq_t5",        .blck_size = 16, .type_size = 10, .is_quantized = true },
+    [GGML_TYPE_FTQ_T6]        = { .type_name = "ftq_t6",        .blck_size = 16, .type_size = 12, .is_quantized = true },
+    [GGML_TYPE_FTQ_PLAIN8]    = { .type_name = "ftq_plain8",    .blck_size = 16, .type_size = 16, .is_quantized = true },
+    [GGML_TYPE_FTQ_INT8ROW]   = { .type_name = "ftq_int8row",   .blck_size = 1,  .type_size = 1,  .is_quantized = true },
+    [GGML_TYPE_FTQ_PACKEDROW] = { .type_name = "ftq_packedrow", .blck_size = 1,  .type_size = 1,  .is_quantized = true },
+    [GGML_TYPE_FTQ_EXPS]      = { .type_name = "ftq_exps",      .blck_size = 1,  .type_size = 1,  .is_quantized = true },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -1162,9 +1173,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "TRELLIS",
     "TRELLIS_GET_ROWS",
+
+    "FITQ",
+    "FITQ_ID",
+    "FITQ_GET_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1282,9 +1297,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "trellis(w,x)",
     "trellis_get_rows(w,ids)",
+
+    "fitq(w,x)",
+    "fitq_id(bank,x,ids)",
+    "fitq_get_rows(w,ids)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4347,6 +4366,92 @@ struct ggml_tensor * ggml_trellis_get_rows_band(
     result->src[4] = post;
     result->src[5] = gather;
     result->src[6] = prev;
+
+    return result;
+}
+
+// FITQ ops
+
+static_assert(sizeof(struct ggml_fitq_mat) == 64, "ggml_fitq_mat size must be 64");
+
+bool ggml_is_fitq_type(enum ggml_type type) {
+    return type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_EXPS;
+}
+
+bool ggml_is_fitq_mat_type(enum ggml_type type) {
+    return type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_PLAIN8;
+}
+
+struct ggml_tensor * ggml_fitq_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * meta,
+        int32_t               rot_in_log2,
+        int32_t               rot_out_log2,
+        int32_t               sign_bytes) {
+    GGML_ASSERT(ggml_is_fitq_mat_type(w->type) && ggml_is_matrix(w));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == w->ne[0]);
+    GGML_ASSERT(meta->type == GGML_TYPE_I8 && ggml_is_vector(meta) && (size_t) meta->ne[0] >= sizeof(struct ggml_fitq_mat));
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+    int32_t params[3] = { rot_in_log2, rot_out_log2, sign_bytes };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_FITQ;
+    result->src[0] = w;
+    result->src[1] = x;
+    result->src[2] = meta;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_fitq_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * bank,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        int32_t               K,
+        int32_t               N) {
+    GGML_ASSERT(bank->type == GGML_TYPE_FTQ_EXPS && ggml_is_matrix(bank) && bank->ne[0] > 0 && bank->ne[0] % 64 == 0);
+    GGML_ASSERT(K > 0 && K % 16 == 0 && N > 0 && N % 16 == 0);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == K && x->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(x->ne[1] == 1 || x->ne[1] == ids->ne[0]);
+    GGML_ASSERT(x->ne[2] == ids->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N, ids->ne[0], ids->ne[1]);
+    int32_t params[2] = { K, N };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_FITQ_ID;
+    result->src[0] = bank;
+    result->src[1] = x;
+    result->src[2] = ids;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_fitq_get_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * meta,
+        int32_t               K,
+        int32_t               code) {
+    GGML_ASSERT((w->type == GGML_TYPE_FTQ_INT8ROW || w->type == GGML_TYPE_FTQ_PACKEDROW) && ggml_is_matrix(w));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[3] == 1);
+    GGML_ASSERT(meta->type == GGML_TYPE_I8 && ggml_is_vector(meta) && (size_t) meta->ne[0] >= sizeof(struct ggml_fitq_mat) + (size_t) w->ne[1] * 2);
+    GGML_ASSERT(K > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, K, ids->ne[0], ids->ne[1], ids->ne[2]);
+    int32_t params[2] = { K, code };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_FITQ_GET_ROWS;
+    result->src[0] = w;
+    result->src[1] = ids;
+    result->src[2] = meta;
 
     return result;
 }

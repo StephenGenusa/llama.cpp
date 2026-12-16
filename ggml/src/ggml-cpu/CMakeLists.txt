@@ -53,6 +53,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/unary-ops.cpp
         ggml-cpu/trellis.h
         ggml-cpu/trellis.cpp
+        ggml-cpu/fitq.h
+        ggml-cpu/fitq.cpp
         ggml-cpu/simd-mappings.h
         ggml-cpu/vec.h
         ggml-cpu/vec.cpp

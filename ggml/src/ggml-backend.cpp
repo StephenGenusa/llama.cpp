@@ -2836,6 +2836,8 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_ARGMAX:
         case GGML_OP_CONV_2D:
         case GGML_OP_TRELLIS: // trellis fork
+        case GGML_OP_FITQ:
+        case GGML_OP_FITQ_ID:
             return true;
         default:
             return false;

@@ -1,0 +1,23 @@
+libfitq - FITQ CUDA kernel library for ggml-cuda
+
+This directory contains CUDA kernels and format definitions ported from:
+
+* tqLLM (https://github.com/turbo-tan/tqllm)
+  Copyright 2026 David Y. Tan (turbo-tan), https://tqllm.com
+  Licensed under the Apache License, Version 2.0 (see LICENSE).
+  Original tqLLM NOTICE retained per Apache License 2.0 section 4(d).
+
+* FITQ specification and reference codec (https://github.com/Morrowmake/fitq)
+  Copyright 2026 Morrowmake
+  Code licensed under the Apache License, Version 2.0; FORMAT.md specification
+  under CC BY 4.0.
+
+Modifications in this directory:
+- Added minimal standalone shim headers (common.cuh, device_caps.hpp, gguf.hpp,
+  quant_kernels.cuh, weight_format.hpp) to decouple from tqLLM engine types and
+  align GGML_FITQ_* type constants with ggml.h (50..60).
+- Added two-pass register activation path for cols > 5120 with rot_in <= 128 in
+  fitq_act.cuh / fitq_act.cu.
+- Added expert_single_f32 wrapper in fitq_experts.cu for GGML_OP_FITQ_ID.
+- Added fitq_rows.cu for GPU int8row/packedrow row lookup (GGML_OP_FITQ_GET_ROWS).
+- Added libfitq.h / libfitq.cpp C++ API for ggml-cuda.

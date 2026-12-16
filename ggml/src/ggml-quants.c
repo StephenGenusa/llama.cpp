@@ -6068,7 +6068,18 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TRL4:
         case GGML_TYPE_TRL5:
         case GGML_TYPE_TRL6:
-            // nothing to validate (trellis: every bit pattern is a valid code)
+        case GGML_TYPE_FTQ_T2:
+        case GGML_TYPE_FTQ_T2P5:
+        case GGML_TYPE_FTQ_T3:
+        case GGML_TYPE_FTQ_T3P5:
+        case GGML_TYPE_FTQ_T4:
+        case GGML_TYPE_FTQ_T5:
+        case GGML_TYPE_FTQ_T6:
+        case GGML_TYPE_FTQ_PLAIN8:
+        case GGML_TYPE_FTQ_INT8ROW:
+        case GGML_TYPE_FTQ_PACKEDROW:
+        case GGML_TYPE_FTQ_EXPS:
+            // nothing to validate (trellis/FITQ: validated by op header)
             break;
         default:
             {

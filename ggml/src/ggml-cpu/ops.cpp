@@ -6365,6 +6365,17 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_TRL4:
         case GGML_TYPE_TRL5:
         case GGML_TYPE_TRL6:
+        case GGML_TYPE_FTQ_T2:
+        case GGML_TYPE_FTQ_T2P5:
+        case GGML_TYPE_FTQ_T3:
+        case GGML_TYPE_FTQ_T3P5:
+        case GGML_TYPE_FTQ_T4:
+        case GGML_TYPE_FTQ_T5:
+        case GGML_TYPE_FTQ_T6:
+        case GGML_TYPE_FTQ_PLAIN8:
+        case GGML_TYPE_FTQ_INT8ROW:
+        case GGML_TYPE_FTQ_PACKEDROW:
+        case GGML_TYPE_FTQ_EXPS:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");

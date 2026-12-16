@@ -12,6 +12,7 @@
 #include "unary-ops.h"
 #include "binary-ops.h"
 #include "trellis.h"
+#include "fitq.h"
 #include "vec.h"
 #include "ops.h"
 #include "ggml.h"
@@ -2154,6 +2155,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_trellis(params, tensor);
             } break;
+        case GGML_OP_FITQ:
+            {
+                ggml_compute_forward_fitq(params, tensor);
+            } break;
+        case GGML_OP_FITQ_ID:
+            {
+                ggml_compute_forward_fitq_id(params, tensor);
+            } break;
+        case GGML_OP_FITQ_GET_ROWS:
+            {
+                ggml_compute_forward_fitq_get_rows(params, tensor);
+            } break;
         case GGML_OP_GET_ROWS_BACK:
             {
                 ggml_compute_forward_get_rows_back(params, tensor);
@@ -2625,6 +2638,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SET_ROWS:
         case GGML_OP_TRELLIS_GET_ROWS:
         case GGML_OP_TRELLIS:
+        case GGML_OP_FITQ:
+        case GGML_OP_FITQ_ID:
+        case GGML_OP_FITQ_GET_ROWS:
             {
                 n_tasks = n_threads;
             } break;
@@ -3298,6 +3314,18 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_TRELLIS_GET_ROWS:
                     {
                         cur = ggml_compute_forward_trellis_get_rows_work_size(node, n_tasks);
+                    } break;
+                case GGML_OP_FITQ:
+                    {
+                        cur = ggml_compute_forward_fitq_work_size(node, n_tasks);
+                    } break;
+                case GGML_OP_FITQ_ID:
+                    {
+                        cur = ggml_compute_forward_fitq_id_work_size(node, n_tasks);
+                    } break;
+                case GGML_OP_FITQ_GET_ROWS:
+                    {
+                        cur = 0;
                     } break;
                 case GGML_OP_COUNT:
                     {

@@ -440,13 +440,23 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
     }
 
-    // trellis fork: the trellis types have no to_float, from_float or vec_dot, so only the trellis ops read them
+    // trellis/FITQ types have no to_float, from_float or vec_dot, so only their dedicated ops read them
     if (op->op != GGML_OP_TRELLIS && op->op != GGML_OP_TRELLIS_GET_ROWS) {
         if (ggml_is_trellis_type(op->type)) {
             return false;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             if (op->src[i] && ggml_is_trellis_type(op->src[i]->type)) {
+                return false;
+            }
+        }
+    }
+    if (op->op != GGML_OP_FITQ && op->op != GGML_OP_FITQ_ID && op->op != GGML_OP_FITQ_GET_ROWS) {
+        if (ggml_is_fitq_type(op->type)) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (op->src[i] && ggml_is_fitq_type(op->src[i]->type)) {
                 return false;
             }
         }
@@ -485,6 +495,45 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                     if (i != 1 && op->src[i] && op->src[i]->buffer && !ggml_backend_buft_is_host(op->src[i]->buffer->buft)) {
                         return false;
                     }
+                }
+                return true;
+            }
+        case GGML_OP_FITQ:
+            {
+                if (!ggml_is_fitq_mat_type(src0->type) || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
+                    !op->src[2] || op->src[2]->type != GGML_TYPE_I8) {
+                    return false;
+                }
+                if (src0->buffer && !ggml_backend_buft_is_host(src0->buffer->buft)) {
+                    return false;
+                }
+                if (op->src[2]->buffer && !ggml_backend_buft_is_host(op->src[2]->buffer->buft)) {
+                    return false;
+                }
+                return true;
+            }
+        case GGML_OP_FITQ_ID:
+            {
+                if (src0->type != GGML_TYPE_FTQ_EXPS || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
+                    !op->src[2] || op->src[2]->type != GGML_TYPE_I32) {
+                    return false;
+                }
+                if (src0->buffer && !ggml_backend_buft_is_host(src0->buffer->buft)) {
+                    return false;
+                }
+                return true;
+            }
+        case GGML_OP_FITQ_GET_ROWS:
+            {
+                if ((src0->type != GGML_TYPE_FTQ_INT8ROW && src0->type != GGML_TYPE_FTQ_PACKEDROW) ||
+                    src1->type != GGML_TYPE_I32 || !op->src[2] || op->src[2]->type != GGML_TYPE_I8) {
+                    return false;
+                }
+                if (src0->buffer && !ggml_backend_buft_is_host(src0->buffer->buft)) {
+                    return false;
+                }
+                if (op->src[2]->buffer && !ggml_backend_buft_is_host(op->src[2]->buffer->buft)) {
+                    return false;
                 }
                 return true;
             }

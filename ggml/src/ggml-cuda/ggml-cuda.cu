@@ -32,6 +32,7 @@
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/trellis.cuh"
+#include "ggml-cuda/fitq.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -2155,6 +2156,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TRELLIS:
             ggml_cuda_op_trellis(ctx, dst);
             break;
+        case GGML_OP_FITQ:
+            ggml_cuda_op_fitq(ctx, dst);
+            break;
+        case GGML_OP_FITQ_ID:
+            ggml_cuda_op_fitq_id(ctx, dst);
+            break;
+        case GGML_OP_FITQ_GET_ROWS:
+            ggml_cuda_op_fitq_get_rows(ctx, dst);
+            break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
             break;
@@ -3566,6 +3576,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+    // FITQ types have no generic CUDA kernels; only FITQ ops read them
+    if (op->op != GGML_OP_FITQ && op->op != GGML_OP_FITQ_ID && op->op != GGML_OP_FITQ_GET_ROWS) {
+        if (ggml_is_fitq_type(op->type)) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (op->src[i] && ggml_is_fitq_type(op->src[i]->type)) {
+                return false;
+            }
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -3623,6 +3645,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_trellis_supported(op) && ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_CC_AMPERE;
         case GGML_OP_TRELLIS_GET_ROWS:
             return false;
+        case GGML_OP_FITQ:
+            return ggml_cuda_fitq_supported(op) && ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_CC_AMPERE;
+        case GGML_OP_FITQ_ID:
+            return ggml_cuda_fitq_id_supported(op) && ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_CC_AMPERE;
+        case GGML_OP_FITQ_GET_ROWS:
+            return ggml_cuda_fitq_get_rows_supported(op);
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -4131,6 +4159,7 @@ static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_
 static int64_t get_op_batch_size(const ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_GET_ROWS:
+        case GGML_OP_FITQ_GET_ROWS:
             return 0;
         case GGML_OP_MUL_MAT:
             return op->ne[1];
