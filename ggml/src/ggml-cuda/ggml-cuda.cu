@@ -3576,8 +3576,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
-    // FITQ types have no generic CUDA kernels; only FITQ ops read them
-    if (op->op != GGML_OP_FITQ && op->op != GGML_OP_FITQ_ID && op->op != GGML_OP_FITQ_GET_ROWS) {
+    // FITQ types have no generic CUDA kernels; only FITQ ops (and leaf tensors) use them
+    if (op->op != GGML_OP_NONE && op->op != GGML_OP_FITQ && op->op != GGML_OP_FITQ_ID && op->op != GGML_OP_FITQ_GET_ROWS) {
         if (ggml_is_fitq_type(op->type)) {
             return false;
         }

@@ -817,6 +817,25 @@ struct llama_trellis {
     ggml_tensor * embed_gather = nullptr;
 };
 
+// FITQ: coded weight metadata and side tensor
+struct llama_fitq_weight {
+    ggml_tensor * meta = nullptr; // I8 [64 + sign_bytes + row_scale_bytes + out_sign_bytes], NULL for FTQ_EXPS
+    int32_t K            = 0;
+    int32_t N            = 0;
+    int32_t rot_in_log2  = 0;
+    int32_t rot_out_log2 = 0;
+    int32_t sign_bytes   = 0;
+    int32_t code         = 0;
+    // GDN ssm_out V-head permutation (tiled [hd, nk, rep] -> grouped [hd, rep, nk])
+    int64_t perm_hd  = 0;
+    int64_t perm_nk  = 0;
+    int64_t perm_rep = 0;
+};
+
+struct llama_fitq {
+    std::unordered_map<const ggml_tensor *, llama_fitq_weight> weights;
+};
+
 struct llama_rope_params {
     int32_t n_rot      = 0; // 0 if the layer has no RoPE
     int32_t n_offs     = 0; // first rotated dim in a cached K head
@@ -854,6 +873,14 @@ struct llama_model {
     const llama_trellis_weight * trellis_weight(const ggml_tensor * w) const {
         const auto it = trellis.weights.find(w);
         return it == trellis.weights.end() ? nullptr : &it->second;
+    }
+
+    // FITQ coded weights (empty for other models)
+    llama_fitq fitq;
+
+    const llama_fitq_weight * fitq_weight(const ggml_tensor * w) const {
+        const auto it = fitq.weights.find(w);
+        return it == fitq.weights.end() ? nullptr : &it->second;
     }
 
     llama_weight_scales w_scales;
@@ -1181,6 +1208,10 @@ struct llama_model_base : public llama_model {
     bool create_trellis_embed_bands(int64_t n_embd, int64_t n_vocab);
     bool create_trellis_banded(const char * key, llm_tensor tensor, const char * what, int64_t n_embd, int64_t n_vocab,
             std::vector<ggml_tensor *> & bands, ggml_tensor *& gather);
+
+    // FITQ side tensor loader and post-load header validation
+    void create_fitq_sides(llama_model_loader & ml, const LLM_TN_IMPL & tn, ggml_tensor * w, int64_t K, int64_t N);
+    void init_fitq_headers(llama_model_loader & ml);
 
     // helper: read the prism.hadamard metadata and record which weights are folded
     void load_hparams_hadamard(llama_model_loader & ml);

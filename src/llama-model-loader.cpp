@@ -1101,6 +1101,27 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * post = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, w->ne[1]);
                 op_tensor = ggml_trellis_get_rows(ctx, w, ids, s16, pre, post, desc, 7);
             } break;
+        case GGML_OP_FITQ:
+            {
+                const int32_t rot_in_log2 = w->ne[0] > 8192 ? 7 : 0;
+                ggml_tensor * b    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], 512);
+                ggml_tensor * meta = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) sizeof(struct ggml_fitq_mat));
+                op_tensor = ggml_fitq_mul_mat(ctx, w, b, meta, rot_in_log2, 0, 0);
+            } break;
+        case GGML_OP_FITQ_ID:
+            {
+                const int n_ids_used = (int) std::max<uint32_t>(1u, hparams.n_expert_used_max());
+                ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, n_ids_used, 512);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                op_tensor = ggml_fitq_mul_mat_id(ctx, w, b, ids, 256, 128);
+            } break;
+        case GGML_OP_FITQ_GET_ROWS:
+            {
+                const int32_t K = w->type == GGML_TYPE_FTQ_INT8ROW ? (int32_t) w->ne[0] : (int32_t) hparams.n_embd;
+                ggml_tensor * ids  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 512);
+                ggml_tensor * meta = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) sizeof(struct ggml_fitq_mat) + w->ne[1] * 2);
+                op_tensor = ggml_fitq_get_rows(ctx, w, ids, meta, K, 0);
+            } break;
         case GGML_OP_MUL_MAT_ID:
             {
                 // Used for either MoE expert routing or embedded adapter routing
@@ -1229,6 +1250,26 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
             op = GGML_OP_TRELLIS;
         } else if (op == GGML_OP_GET_ROWS) {
             op = GGML_OP_TRELLIS_GET_ROWS;
+        }
+    }
+    // FITQ: place side .fitq_meta tensors on the same device/buft as their weight
+    if (!ggml_is_fitq_type(tensor->type) && strstr(tensor->name, ".fitq_meta") != nullptr &&
+            (op == GGML_OP_MUL_MAT || op == GGML_OP_GET_ROWS)) {
+        ggml_init_params params = { ggml_tensor_overhead(), NULL, true };
+        ggml_context_ptr ctx { ggml_init(params) };
+        ggml_tensor * probe = op == GGML_OP_GET_ROWS
+            ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_FTQ_INT8ROW, 256, 256)
+            : ggml_new_tensor_2d(ctx.get(), GGML_TYPE_FTQ_T3, 256, 256);
+        ggml_set_name(probe, tensor->name);
+        return select_weight_buft(hparams, probe, nullptr, op, buft_list);
+    }
+    if (ggml_is_fitq_type(tensor->type)) {
+        if (tensor->type == GGML_TYPE_FTQ_EXPS && op == GGML_OP_MUL_MAT_ID) {
+            op = GGML_OP_FITQ_ID;
+        } else if (ggml_is_fitq_mat_type(tensor->type) && op == GGML_OP_MUL_MAT) {
+            op = GGML_OP_FITQ;
+        } else if ((tensor->type == GGML_TYPE_FTQ_INT8ROW || tensor->type == GGML_TYPE_FTQ_PACKEDROW) && op == GGML_OP_GET_ROWS) {
+            op = GGML_OP_FITQ_GET_ROWS;
         }
     }
     GGML_ASSERT(!buft_list->empty());

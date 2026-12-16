@@ -123,6 +123,9 @@ size_t ggml_compute_forward_fitq_work_size(const struct ggml_tensor * dst, int n
     const int64_t K = w->ne[0];
     const int64_t N = w->ne[1];
     const int64_t T = x->ne[1] * x->ne[2] * x->ne[3];
+    if (T <= 0) {
+        return 0;
+    }
     const size_t x_rot_bytes = (size_t) T * (size_t) K * sizeof(float);
     const size_t tmp_per_thr = ((size_t) std::max(K, N) + 16u) * sizeof(double);
     return x_rot_bytes + 64u + (size_t) n_tasks * tmp_per_thr;
@@ -141,6 +144,9 @@ void ggml_compute_forward_fitq(const struct ggml_compute_params * params, struct
     const int64_t K = w->ne[0];
     const int64_t N = w->ne[1];
     const int64_t T = x->ne[1] * x->ne[2] * x->ne[3];
+    if (T <= 0) {
+        return;
+    }
     const size_t rot_in  = (size_t) 1u << hdr.rot_in_log2;
     const size_t rot_out = (size_t) 1u << hdr.rot_out_log2;
 
@@ -210,6 +216,9 @@ void ggml_compute_forward_fitq_id(const struct ggml_compute_params * params, str
     const int64_t topk       = ids->ne[0];
     const int64_t n_tokens   = ids->ne[1];
     const int64_t total_a    = topk * n_tokens;
+    if (total_a <= 0) {
+        return;
+    }
     const bool per_assign    = x->ne[1] == topk && topk > 1;
 
     const size_t per_thr_bytes = ((size_t) K + 16u) * sizeof(float) + ((size_t) std::max(K, N) + 16u) * sizeof(double) + 64u;

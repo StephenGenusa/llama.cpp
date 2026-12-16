@@ -264,7 +264,7 @@ llama_context::llama_context(
             cparams.ctx_other = params.ctx_other;
 
             const llama_model * target = llama_get_model(params.ctx_other);
-            auto shareable = [](const ggml_tensor * t) { return t != nullptr && !ggml_is_trellis_type(t->type); };
+            auto shareable = [](const ggml_tensor * t) { return t != nullptr && !ggml_is_trellis_type(t->type) && !ggml_is_fitq_type(t->type); };
             if ((model.tok_embd == nullptr && !shareable(target->tok_embd)) ||
                 (model.output   == nullptr && !shareable(target->output))) {
                 throw std::runtime_error(model.arch_name() + " needs the target model's token embedding and output, "

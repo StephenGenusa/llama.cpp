@@ -2268,6 +2268,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     check_trellis_gathers(trellis);
     check_trellis_uses(*this);
+    init_fitq_headers(ml);
 
     return true;
 }
@@ -2634,6 +2635,40 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                     "(this tensor is used by %s)", tn.str().c_str(), ggml_op_name(op)));
         }
     }
+    if (meta != nullptr && ggml_is_fitq_type(meta->type) && !(flags & TENSOR_SKIP)) {
+        if (flags & TENSOR_DUPLICATED) {
+            throw std::runtime_error(format("fitq: %s is FITQ-coded and cannot be shared as a tied tensor", tn.str().c_str()));
+        }
+        int64_t logical_K = ne.size() > 0 ? ne.begin()[0] : 0;
+        int64_t logical_N = ne.size() > 1 ? ne.begin()[1] : 0;
+        ggml_tensor * t = nullptr;
+        if (meta->type == GGML_TYPE_FTQ_EXPS) {
+            const int64_t n_exps = ne.size() > 2 ? ne.begin()[2] : 0;
+            if (n_exps <= 0 || meta->ne[1] != n_exps || meta->ne[2] != 1 || (meta->ne[0] % 64) != 0) {
+                throw std::runtime_error(format("fitq: invalid FTQ_EXPS shape [%lld, %lld] for %s (expected n_experts=%lld)",
+                        (long long) meta->ne[0], (long long) meta->ne[1], tn.str().c_str(), (long long) n_exps));
+            }
+            t = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn, {meta->ne[0], meta->ne[1]}, flags);
+        } else if (meta->type == GGML_TYPE_FTQ_PACKEDROW) {
+            if (logical_N <= 0 || meta->ne[1] != logical_N || meta->ne[2] != 1 || (logical_K % 32) != 0) {
+                throw std::runtime_error(format("fitq: invalid FTQ_PACKEDROW shape [%lld, %lld] for %s (expected K=%lld N=%lld)",
+                        (long long) meta->ne[0], (long long) meta->ne[1], tn.str().c_str(), (long long) logical_K, (long long) logical_N));
+            }
+            t = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn, {meta->ne[0], meta->ne[1]}, flags);
+        } else {
+            t = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn, ne, flags);
+        }
+        if (t != nullptr) {
+            create_fitq_sides(ml, tn, t, logical_K, logical_N);
+        }
+        return t;
+    }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
@@ -2729,6 +2764,88 @@ void llama_model_base::create_trellis_sides(llama_model_loader & ml, const LLM_T
         throw std::runtime_error(format("trellis: %s is not a valid side description", key.c_str()));
     }
     trellis.weights[w] = std::move(tw);
+}
+
+void llama_model_base::create_fitq_sides(llama_model_loader & ml, const LLM_TN_IMPL & tn, ggml_tensor * w, int64_t K, int64_t N) {
+    llama_fitq_weight fw;
+    fw.K = (int32_t) K;
+    fw.N = (int32_t) N;
+    if (w->type == GGML_TYPE_FTQ_EXPS) {
+        fitq.weights[w] = fw;
+        return;
+    }
+    std::string base = tn.suffix != nullptr ? tn.suffix : "";
+    if (base == "weight") {
+        base.clear();
+    } else if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+        base.resize(base.size() - 7);
+    } else {
+        throw std::runtime_error(format("fitq: coded tensor %s does not end in weight", tn.str().c_str()));
+    }
+    const std::string suffix = base.empty() ? std::string("fitq_meta") : base + ".fitq_meta";
+    const LLM_TN_IMPL mtn(tn.arch, tn.tensor, suffix.c_str(), tn.bid, tn.xid);
+    const std::string mname = mtn.str();
+    const ggml_tensor * mmeta = ml.get_tensor_meta(mname.c_str());
+    const int64_t * mne = nullptr;
+    if (mmeta != nullptr) {
+        mne = mmeta->ne;
+    } else {
+        const int64_t tid = gguf_find_tensor(ml.metadata, mname.c_str());
+        if (tid == -1) {
+            throw std::runtime_error(format("fitq: missing side tensor %s for %s", mname.c_str(), tn.str().c_str()));
+        }
+        mne = gguf_get_tensor_ne(ml.metadata, tid);
+    }
+    fw.meta = create_tensor(ml, mtn, {mne[0]}, 0);
+    if (!fw.meta || fw.meta->type != GGML_TYPE_I8 || (size_t) fw.meta->ne[0] < sizeof(struct ggml_fitq_mat)) {
+        throw std::runtime_error(format("fitq: invalid side tensor %s", mname.c_str()));
+    }
+    fitq.weights[w] = fw;
+}
+
+void llama_model_base::init_fitq_headers(llama_model_loader & ml) {
+    if (fitq.weights.empty()) {
+        return;
+    }
+    bool gdn_v_grouped = false;
+    ml.get_key("fitq.gdn_v_grouped", gdn_v_grouped, false);
+    size_t n_dense = 0, n_exps = 0, n_rows = 0;
+    for (auto & [w, fw] : fitq.weights) {
+        if (w->type == GGML_TYPE_FTQ_EXPS) {
+            n_exps++;
+            continue;
+        }
+        struct ggml_fitq_mat hdr;
+        ggml_backend_tensor_get(fw.meta, &hdr, 0, sizeof(hdr));
+        if (hdr.magic != GGML_FITQ_MAGIC) {
+            throw std::runtime_error(format("fitq: bad header magic in %s", ggml_get_name(fw.meta)));
+        }
+        if ((int32_t) hdr.cols != fw.K || (int32_t) hdr.rows != fw.N) {
+            throw std::runtime_error(format("fitq: header shape [%u, %u] mismatches tensor %s [%d, %d]",
+                    hdr.cols, hdr.rows, ggml_get_name(w), fw.K, fw.N));
+        }
+        fw.rot_in_log2  = (int32_t) hdr.rot_in_log2;
+        fw.rot_out_log2 = (int32_t) hdr.rot_out_log2;
+        fw.sign_bytes   = (int32_t) hdr.sign_bytes;
+        fw.code         = (int32_t) hdr.code;
+        if (gdn_v_grouped && strstr(ggml_get_name(w), ".ssm_out.") != nullptr) {
+            const int64_t n_v = hparams.ssm_dt_rank;
+            const int64_t n_k = hparams.ssm_n_group;
+            if (n_k > 0 && n_v > n_k && (n_v % n_k) == 0 && (fw.K % n_v) == 0) {
+                fw.perm_hd  = fw.K / n_v;
+                fw.perm_nk  = n_k;
+                fw.perm_rep = n_v / n_k;
+            }
+        }
+        if (w->type == GGML_TYPE_FTQ_INT8ROW || w->type == GGML_TYPE_FTQ_PACKEDROW) {
+            n_rows++;
+        } else {
+            n_dense++;
+        }
+    }
+    LLAMA_LOG_INFO("%s: loaded %zu FITQ tensors (%zu dense, %zu expert banks, %zu row tables%s)\n",
+            __func__, fitq.weights.size(), n_dense, n_exps, n_rows,
+            gdn_v_grouped ? ", gdn_v_grouped" : "");
 }
 
 bool llama_model_base::create_trellis_banded(const char * key, llm_tensor tensor, const char * what, int64_t n_embd,

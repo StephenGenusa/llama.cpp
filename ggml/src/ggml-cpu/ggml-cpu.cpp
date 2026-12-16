@@ -451,7 +451,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             }
         }
     }
-    if (op->op != GGML_OP_FITQ && op->op != GGML_OP_FITQ_ID && op->op != GGML_OP_FITQ_GET_ROWS) {
+    if (op->op != GGML_OP_NONE && op->op != GGML_OP_FITQ && op->op != GGML_OP_FITQ_ID && op->op != GGML_OP_FITQ_GET_ROWS) {
         if (ggml_is_fitq_type(op->type)) {
             return false;
         }

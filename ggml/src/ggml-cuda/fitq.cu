@@ -29,7 +29,7 @@ bool ggml_cuda_fitq_supported(const ggml_tensor * op) {
     if (K <= 0 || N <= 0 || (K % 16) != 0 || (w->type != GGML_TYPE_FTQ_PLAIN8 && (N % 16) != 0)) {
         return false;
     }
-    if (T <= 0 || T > 65535) {
+    if (T < 0 || T > 65535) {
         return false;
     }
     const int32_t rot_in_log2  = ggml_get_op_params_i32(op, 0);
@@ -107,6 +107,9 @@ void ggml_cuda_op_fitq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     d.sign_bytes   = ggml_get_op_params_i32(dst, 2);
 
     const int tokens = (int) (x->ne[1] * x->ne[2] * x->ne[3]);
+    if (tokens <= 0) {
+        return;
+    }
     const size_t wsb = libfitq::dense_workspace_bytes(d, tokens);
     ggml_cuda_pool_alloc<char> wbuf(ctx.pool());
     void * ws = nullptr;
@@ -134,6 +137,9 @@ void ggml_cuda_op_fitq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int topk   = (int) ids->ne[0];
     const int tokens = (int) ids->ne[1];
+    if (topk <= 0 || tokens <= 0) {
+        return;
+    }
     const bool per_assignment = (x->ne[1] == topk && topk > 1);
 
     const size_t wsb = libfitq::expert_workspace_bytes(d, tokens, topk, nullptr, nullptr);
@@ -161,6 +167,9 @@ void ggml_cuda_op_fitq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const int code   = ggml_get_op_params_i32(dst, 1);
     const int N      = (int) w->ne[1];
     const int n_rows = (int) ggml_nelements(ids);
+    if (n_rows <= 0) {
+        return;
+    }
 
     const int rc = libfitq::get_rows_f32(
         (int) w->type, w->data, meta->data, (const int32_t *) ids->data,

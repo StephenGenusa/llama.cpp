@@ -1954,6 +1954,24 @@ ggml_tensor * llm_graph_context::build_trellis_bands(ggml_tensor * cur) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    // FITQ: dense coded linear
+    if (const llama_fitq_weight * fw = model.fitq_weight(w)) {
+        ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        if (fw->perm_rep > 1) {
+            const int64_t ne1 = x->ne[1], ne2 = x->ne[2], ne3 = x->ne[3];
+            x = ggml_reshape_4d(ctx0, x, fw->perm_hd, fw->perm_nk, fw->perm_rep, ne1 * ne2 * ne3);
+            x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));
+            x = ggml_reshape_4d(ctx0, x, fw->perm_hd * fw->perm_nk * fw->perm_rep, ne1, ne2, ne3);
+        }
+        ggml_tensor * res = ggml_fitq_mul_mat(ctx0, w, x, fw->meta, fw->rot_in_log2, fw->rot_out_log2, fw->sign_bytes);
+        if (gf) {
+            ggml_build_forward_expand(gf, res);
+        }
+        if (ggml_tensor * w_s = get_weight_scale(w)) {
+            res = ggml_mul(ctx0, res, w_s);
+        }
+        return res;
+    }
     // trellis fork: a trellis-coded weight runs as one coded linear
     if (const llama_trellis_weight * tw = model.trellis_weight(w)) {
         ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
@@ -2051,6 +2069,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * slots,
                  bool   cached,
                   int   il) const {
+    if (const llama_fitq_weight * fw = model.fitq_weight(w)) {
+        ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        ggml_tensor * idx = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids);
+        ggml_tensor * res = ggml_fitq_mul_mat_id(ctx0, w, x, idx, fw->K, fw->N);
+        if (gf) {
+            ggml_build_forward_expand(gf, res);
+        }
+        return res;
+    }
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
@@ -2941,8 +2968,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
-        // trellis fork: coded embedding or banded coded embedding
+        // trellis/FITQ coded embedding
         const llama_trellis_weight * tw = tok_embd ? model.trellis_weight(tok_embd) : nullptr;
+        const llama_fitq_weight    * fw = tok_embd ? model.fitq_weight(tok_embd)    : nullptr;
         auto get_rows = [&](ggml_tensor * ids) {
             if (tok_embd == nullptr) {
                 GGML_ASSERT(!model.trellis.embed_bands.empty() && model.trellis.embed_gather != nullptr);
@@ -2955,6 +2983,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
                     row0 += w->ne[1];
                 }
                 return rows;
+            }
+            if (fw != nullptr) {
+                return ggml_fitq_get_rows(ctx0, tok_embd, ids, fw->meta, fw->K, fw->code);
             }
             return tw ? ggml_trellis_get_rows(ctx0, tok_embd, ids, tw->s16, tw->pre, tw->post, tw->desc.data(),
                                               (int) tw->desc.size())
