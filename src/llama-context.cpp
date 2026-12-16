@@ -2051,6 +2051,63 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+bool llama_context::set_adapter_platos(
+        const llama_adapter_platos * adapter,
+                             float   alpha_override,
+                             float   threshold_override) {
+    if (adapter == nullptr) {
+        platos = nullptr;
+        platos_seq_state.clear();
+        platos_alpha     = 0.0f;
+        platos_threshold = std::numeric_limits<float>::quiet_NaN();
+        sched_need_reserve = true;
+        return true;
+    }
+
+    if (!std::isnan(alpha_override) && !std::isfinite(alpha_override)) {
+        LLAMA_LOG_ERROR("%s: non-finite platos alpha_override\n", __func__);
+        return false;
+    }
+    if (!std::isnan(threshold_override) && !std::isfinite(threshold_override)) {
+        LLAMA_LOG_ERROR("%s: non-finite platos threshold_override\n", __func__);
+        return false;
+    }
+
+    const auto & hparams = model.hparams;
+    if (adapter->recipient_layer < 1 || adapter->recipient_layer > hparams.n_layer()) {
+        LLAMA_LOG_ERROR("%s: platos recipient_layer=%u out of model range [1, %u]\n",
+                __func__, adapter->recipient_layer, hparams.n_layer());
+        return false;
+    }
+    if (adapter->locus == LLAMA_PLATOS_LOCUS_FFN_OUT && model.arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_ERROR("%s: platos ffn_out locus is only supported on qwen4exp models\n", __func__);
+        return false;
+    }
+    const uint64_t hc = std::max<uint64_t>(1u, hparams.dsv4_hc_mult);
+    const uint64_t expected_d = (adapter->locus == LLAMA_PLATOS_LOCUS_BUNDLE)
+        ? ((uint64_t) hparams.n_embd * hc)
+        : (uint64_t) hparams.n_embd;
+    if ((uint64_t) adapter->hidden_size != expected_d) {
+        LLAMA_LOG_ERROR("%s: platos hidden_size=%u does not match context model width %llu\n",
+                __func__, adapter->hidden_size, (unsigned long long) expected_d);
+        return false;
+    }
+
+    platos = adapter;
+    platos_seq_state.clear();
+    platos_alpha = std::isnan(alpha_override) ? adapter->default_alpha : alpha_override;
+    if (std::isnan(threshold_override)) {
+        platos_threshold = adapter->default_threshold;
+    } else if (threshold_override < 0.0f) {
+        platos_threshold = std::numeric_limits<float>::quiet_NaN();
+    } else {
+        platos_threshold = threshold_override;
+    }
+
+    sched_need_reserve = true;
+    return true;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -3364,6 +3421,10 @@ llm_graph_params llama_context::graph_params(
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
+        /*.platos           =*/ platos,
+        /*.platos_seq_state =*/ &platos_seq_state,
+        /*.platos_alpha     =*/ platos_alpha,
+        /*.platos_threshold =*/ platos_threshold,
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
@@ -5241,6 +5302,27 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+llama_adapter_platos * llama_adapter_platos_init(
+        const llama_model * model,
+               const char * path_bank) {
+    return llama_adapter_platos_init_impl(model, path_bank);
+}
+
+void llama_adapter_platos_free(llama_adapter_platos * adapter) {
+    delete adapter;
+}
+
+int32_t llama_set_adapter_platos(
+        llama_context * ctx,
+ const llama_adapter_platos * adapter,
+                float   alpha_override,
+                float   threshold_override) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->set_adapter_platos(adapter, alpha_override, threshold_override) ? 0 : -1;
 }
 
 //

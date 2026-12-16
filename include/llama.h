@@ -498,6 +498,7 @@ extern "C" {
 
     // lora adapter
     struct llama_adapter_lora;
+    struct llama_adapter_platos;
 
     LLAMA_API const char * llama_version(void);
 
@@ -777,6 +778,22 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Load a platos-key SubjectDeltaBank (.platos.gguf) mapped lazily in host RAM.
+    LLAMA_API struct llama_adapter_platos * llama_adapter_platos_init(
+            const struct llama_model * model,
+                          const char * path_bank);
+
+    LLAMA_API void llama_adapter_platos_free(struct llama_adapter_platos * adapter);
+
+    // Attach a platos-key SubjectDeltaBank to ctx (or pass adapter=NULL to detach).
+    // Pass NaN for alpha_override or threshold_override to use the bank's defaults;
+    // pass threshold_override < 0 to force ungated injection.
+    LLAMA_API int32_t llama_set_adapter_platos(
+            struct llama_context * ctx,
+     const struct llama_adapter_platos * adapter,
+                           float   alpha_override,
+                           float   threshold_override);
 
     //
     // Memory

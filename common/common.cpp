@@ -1144,8 +1144,9 @@ struct common_init_result::impl {
 
     common_threadpools threadpools;
 
-    llama_model_ptr   model;
-    llama_context_ptr context;
+    llama_model_ptr          model;
+    llama_adapter_platos_ptr platos;
+    llama_context_ptr        context;
 
     std::vector<llama_adapter_lora_ptr> lora;
 
@@ -1401,6 +1402,21 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
+    if (!params.platos_bank_path.empty()) {
+        pimpl->platos.reset(llama_adapter_platos_init(model, params.platos_bank_path.c_str()));
+        if (!pimpl->platos) {
+            COM_ERR("failed to load platos bank '%s'\n", params.platos_bank_path.c_str());
+            pimpl->context.reset();
+            return;
+        }
+        if (llama_set_adapter_platos(lctx, pimpl->platos.get(), params.platos_alpha, params.platos_threshold) != 0) {
+            COM_ERR("failed to attach platos bank '%s'\n", params.platos_bank_path.c_str());
+            pimpl->context.reset();
+            pimpl->platos.reset();
+            return;
+        }
+    }
+
     set_process_priority(params.cpuparams.priority);
 
     pimpl->threadpools.init(lctx, params);
@@ -1429,6 +1445,10 @@ void common_init_result::reset_samplers() {
 
 std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
+}
+
+llama_adapter_platos_ptr & common_init_result::platos() {
+    return pimpl->platos;
 }
 
 // only for warmup and probe decodes, fill zeros as dummy input

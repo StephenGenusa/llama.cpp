@@ -102,13 +102,32 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
 
+## Plato's Key Sidecar Banks (`--platos-bank`)
+
+This fork includes native support for donor-absent `SubjectDeltaBank` sidecars from [platos-key-for-humans](https://github.com/StephenGenusa/platos-key-for-humans) (`v0.9.1+`), injecting per-entity activation deltas at `recipient_layer` without modifying model weights:
+
+- Storage formats: `int8`, `int4` (group size 64), `fp16`, `fp32`, plus optional subject aliases and a 1-pass `InHookUncertaintyGate` executed inside the ggml compute graph
+- Architectures: all `llama.cpp` architectures via the residual stream (`bundle`), plus Qwen4 4-stream HC (`bundle` and `ffn_out` loci); compatible with standard GGUF, NariQ/Trellis, FITQ, and PrismML/Bonsai quantizations
+- Memory and latency: banks are `mmap`-backed on the host (0 MB extra VRAM) and add negligible serving overhead
+
+Convert a `SubjectDeltaBank` `.npz` (with optional uncertainty gate `.npz`) to `.platos.gguf` and attach it at runtime:
+
+```sh
+# Convert a platos-key SubjectDeltaBank (.npz) to .platos.gguf
+python3 convert_platos_bank_to_gguf.py bank.npz -o bank.platos.gguf --gate gate.npz --threshold 0.50
+
+# Run with llama-cli, llama-server, or llama-perplexity
+llama-server -m model.gguf --platos-bank bank.platos.gguf --platos-alpha 0.75 --platos-threshold 0.50
+```
+
 ## Incorporated Decoders and Licensing
 
-This unified fork builds on `llama.cpp` and incorporates low-bit quantization decoders and CUDA kernels from the following projects. All original licenses and notices are preserved in the repository:
+This unified fork builds on `llama.cpp` and incorporates low-bit quantization decoders, CUDA kernels, and sidecar activation-patching support from the following projects. All original licenses and notices are preserved in the repository:
 
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) - Core LLM/MLLM inference engine and `ggml` library - MIT License ([LICENSE](LICENSE))
 - [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) - PrismML / Ternary Bonsai CPU and CUDA decoders (`PTQ1_0`, `PQ2_0`, `PQ1_0`, `PQ2_0M` KV cache) and Hadamard-folded weight support - MIT License ([LICENSE](LICENSE))
 - [nari-labs/nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp) - NariQ trellis decoders (`TRL1`-`TRL6`, `GGML_OP_TRELLIS`, `GGML_OP_TRELLIS_GET_ROWS`) and vendored CUDA `libtrellis` - MIT License (`llama.cpp` integration, [LICENSE](LICENSE)) and Apache License 2.0 (`libtrellis`, [ggml/src/ggml-cuda/libtrellis/LICENSE](ggml/src/ggml-cuda/libtrellis/LICENSE))
 - [turbo-tan/tqllm](https://github.com/turbo-tan/tqllm) - FITQ CUDA dense INT8 MMA/cuBLASLt and mixed-bit MoE expert kernels (`ggml/src/ggml-cuda/libfitq/`) - Apache License 2.0, Copyright 2026 David Y. Tan (turbo-tan) ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE))
 - [Morrowmake/fitq](https://github.com/Morrowmake/fitq) - FITQ format specification, reference ring/tile decoder (`ggml/src/ggml-fitq.cpp`), `.fitq` container reader (`convert_fitq_to_gguf.py`), and `FORMAT.md` section 6.8 conformance test vectors (`tests/test-fitq.cpp`) - Code under Apache License 2.0, Copyright 2026 Morrowmake ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE)); `FORMAT.md` specification and section 6.8 test vectors under CC BY 4.0 ([licenses/LICENSE-fitq-CC-BY-4.0.txt](licenses/LICENSE-fitq-CC-BY-4.0.txt))
+- [StephenGenusa/platos-key-for-humans](https://github.com/StephenGenusa/platos-key-for-humans) - Plato's Key `SubjectDeltaBank` sidecar format, GGUF converter (`convert_platos_bank_to_gguf.py`), and 1-pass `InHookUncertaintyGate` integration (`src/llama-platos.h`, `src/llama-platos.cpp`) - MIT License ([LICENSE](LICENSE))
 - Upstream bundled third-party components in [licenses/](licenses/) (`nlohmann/json` MIT, `shaderc` Apache 2.0, `cpp-httplib` MIT, `wuffs` Apache 2.0/MIT, `miniaudio` Public Domain, `subprocess.h` Public Domain)

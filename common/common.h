@@ -565,6 +565,10 @@ struct common_params {
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
+    std::string platos_bank_path;                                       // path to .platos.gguf SubjectDeltaBank
+    float       platos_alpha     = std::numeric_limits<float>::quiet_NaN(); // NaN = use bank default
+    float       platos_threshold = std::numeric_limits<float>::quiet_NaN(); // NaN = use bank default, < 0 = ungated
+
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
@@ -1044,6 +1048,7 @@ struct common_init_result {
     void reset_samplers();
 
     std::vector<llama_adapter_lora_ptr> & lora();
+    llama_adapter_platos_ptr & platos();
 
 private:
     struct impl;

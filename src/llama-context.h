@@ -152,6 +152,11 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    bool set_adapter_platos(
+            const llama_adapter_platos * adapter,
+                                 float   alpha_override,
+                                 float   threshold_override);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -355,6 +360,11 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+
+    const llama_adapter_platos * platos           = nullptr;
+    float                        platos_alpha     = 0.0f;
+    float                        platos_threshold = 0.0f;
+    mutable llama_platos_seq_state platos_seq_state;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 

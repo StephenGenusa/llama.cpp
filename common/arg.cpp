@@ -3047,6 +3047,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--platos-bank"}, "FNAME",
+        "path to a platos-key SubjectDeltaBank (.platos.gguf) sidecar for runtime factual fortification",
+        [](common_params & params, const std::string & value) {
+            params.platos_bank_path = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--platos-alpha"}, "N",
+        "override injection scale alpha for --platos-bank (default: bank metadata)",
+        [](common_params & params, const std::string & value) {
+            params.platos_alpha = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--platos-threshold"}, "N",
+        "override 1-pass uncertainty gate threshold for --platos-bank (negative forces ungated)",
+        [](common_params & params, const std::string & value) {
+            params.platos_threshold = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

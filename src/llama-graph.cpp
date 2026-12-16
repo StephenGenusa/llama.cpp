@@ -251,6 +251,59 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_platos::set_input(const llama_ubatch * ubatch) {
+    if (!bank || !model || !t_deltas || !t_ids) {
+        return;
+    }
+
+    const int64_t n_tokens = ubatch ? ubatch->n_tokens : t_ids->ne[0];
+    const size_t  d        = bank->hidden_size;
+
+    if (ubatch) {
+        bank->match_ubatch(model->vocab, *ubatch, alpha, seq_state, scratch);
+    } else {
+        scratch.n_patches = 0;
+        scratch.deltas.assign((size_t) (LLAMA_PLATOS_MAX_PATCHES + 1) * d, 0.0f);
+        scratch.token_ids.assign((size_t) std::max<int64_t>(1, n_tokens), 0);
+        scratch.gate_subj_pos.assign(LLAMA_PLATOS_MAX_PATCHES + 1, 0);
+        scratch.gate_last_pos.assign(LLAMA_PLATOS_MAX_PATCHES + 1, 0);
+    }
+
+    // Upload zero-padded full deltas table when gate multiplies all rows, else only matched rows
+    const size_t upload_rows = use_gate ? (size_t) (LLAMA_PLATOS_MAX_PATCHES + 1) : ((size_t) scratch.n_patches + 1);
+    ggml_backend_tensor_set(t_deltas, scratch.deltas.data(), 0, upload_rows * d * sizeof(float));
+    ggml_backend_tensor_set(t_ids, scratch.token_ids.data(), 0, (size_t) n_tokens * sizeof(int32_t));
+
+    if (use_gate && t_gate_subj_pos && t_gate_last_pos) {
+        // Upload every call: ggml_gallocr reuses input tensor memory after recipient_layer
+        ggml_backend_tensor_set(t_gate_subj_pos, scratch.gate_subj_pos.data(), 0,
+                (size_t) (LLAMA_PLATOS_MAX_PATCHES + 1) * sizeof(int32_t));
+        ggml_backend_tensor_set(t_gate_last_pos, scratch.gate_last_pos.data(), 0,
+                (size_t) (LLAMA_PLATOS_MAX_PATCHES + 1) * sizeof(int32_t));
+        ggml_backend_tensor_set(t_gate_w_last, bank->gate_w_last.data(), 0, d * sizeof(float));
+        ggml_backend_tensor_set(t_gate_w_subj, bank->gate_w_subj.data(), 0, d * sizeof(float));
+        ggml_backend_tensor_set(t_gate_bias,   &bank->gate_bias, 0, sizeof(float));
+        ggml_backend_tensor_set(t_gate_thresh, &threshold,       0, sizeof(float));
+    }
+}
+
+bool llm_graph_input_platos::can_reuse(const llm_graph_params & params) {
+    if (params.platos != bank || !t_ids || t_ids->ne[0] != params.ubatch.n_tokens) {
+        return false;
+    }
+    if (params.platos_alpha != alpha) {
+        return false;
+    }
+    const bool want_gate = bank && bank->has_gate && std::isfinite(params.platos_threshold);
+    if (want_gate != use_gate) {
+        return false;
+    }
+    if (use_gate && params.platos_threshold != threshold) {
+        return false;
+    }
+    return true;
+}
+
 void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -1803,6 +1856,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     backend_cpu      (params.backend_cpu),
     cvec             (params.cvec),
     loras            (params.loras),
+    platos           (params.platos),
+    platos_seq_state (params.platos_seq_state),
+    platos_alpha     (params.platos_alpha),
+    platos_threshold (params.platos_threshold),
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
@@ -1836,7 +1893,80 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
                  int   il) const {
-    return cvec->apply_to(ctx0, cur, il);
+    cur = cvec->apply_to(ctx0, cur, il);
+    cur = build_platos(cur, il, LLAMA_PLATOS_LOCUS_BUNDLE);
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_platos(
+         ggml_tensor * cur,
+                 int   il,
+  llama_platos_locus   locus) const {
+    if (!platos || !platos->matches_layer(il, locus)) {
+        return cur;
+    }
+    if (cur->type != GGML_TYPE_F32) {
+        return cur;
+    }
+
+    const int64_t d = (int64_t) platos->hidden_size;
+    const bool is_2d = (cur->ne[0] == d && cur->ne[1] == n_tokens && cur->ne[2] == 1 && cur->ne[3] == 1);
+    const bool is_3d = (!is_2d && cur->ne[0] * cur->ne[1] == d && cur->ne[2] == n_tokens && cur->ne[3] == 1);
+    if (!is_2d && !is_3d) {
+        return cur;
+    }
+
+    const bool use_gate = platos->has_gate && std::isfinite(platos_threshold);
+    auto inp = std::make_unique<llm_graph_input_platos>(
+            &model, platos, platos_seq_state, platos_alpha, platos_threshold, use_gate);
+
+    inp->t_deltas = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, LLAMA_PLATOS_MAX_PATCHES + 1);
+    ggml_set_name(inp->t_deltas, "platos_deltas");
+    ggml_set_input(inp->t_deltas);
+
+    inp->t_ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tokens, 1);
+    ggml_set_name(inp->t_ids, "platos_ids");
+    ggml_set_input(inp->t_ids);
+
+    ggml_tensor * cur_c  = is_3d ? (ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur)) : cur;
+    ggml_tensor * cur2d  = is_3d ? ggml_reshape_2d(ctx0, cur_c, d, n_tokens) : cur;
+    ggml_tensor * deltas = inp->t_deltas;
+
+    if (use_gate) {
+        // 1-pass InHookUncertaintyGate: p1 = clip(h_last . w_last + h_subj . w_subj + bias, 0, 1)
+        inp->t_gate_subj_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, LLAMA_PLATOS_MAX_PATCHES + 1);
+        inp->t_gate_last_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, LLAMA_PLATOS_MAX_PATCHES + 1);
+        inp->t_gate_w_last   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, 1);
+        inp->t_gate_w_subj   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, 1);
+        inp->t_gate_bias     = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+        inp->t_gate_thresh   = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+        ggml_set_name(inp->t_gate_subj_pos, "platos_gate_subj_pos");
+        ggml_set_name(inp->t_gate_last_pos, "platos_gate_last_pos");
+        ggml_set_name(inp->t_gate_w_last,   "platos_gate_w_last");
+        ggml_set_name(inp->t_gate_w_subj,   "platos_gate_w_subj");
+        ggml_set_name(inp->t_gate_bias,     "platos_gate_bias");
+        ggml_set_name(inp->t_gate_thresh,   "platos_gate_thresh");
+        ggml_set_input(inp->t_gate_subj_pos);
+        ggml_set_input(inp->t_gate_last_pos);
+        ggml_set_input(inp->t_gate_w_last);
+        ggml_set_input(inp->t_gate_w_subj);
+        ggml_set_input(inp->t_gate_bias);
+        ggml_set_input(inp->t_gate_thresh);
+
+        ggml_tensor * h_subj = ggml_get_rows(ctx0, cur2d, inp->t_gate_subj_pos);
+        ggml_tensor * h_last = ggml_get_rows(ctx0, cur2d, inp->t_gate_last_pos);
+        ggml_tensor * s_subj = ggml_mul_mat(ctx0, inp->t_gate_w_subj, h_subj);
+        ggml_tensor * s_last = ggml_mul_mat(ctx0, inp->t_gate_w_last, h_last);
+        ggml_tensor * p1     = ggml_clamp(ctx0, ggml_add(ctx0, ggml_add(ctx0, s_subj, s_last), inp->t_gate_bias), 0.0f, 1.0f);
+        ggml_tensor * diff   = ggml_sub(ctx0, ggml_repeat(ctx0, inp->t_gate_thresh, p1), p1);
+        ggml_tensor * fire   = ggml_step(ctx0, diff);
+        deltas = ggml_mul(ctx0, deltas, fire);
+    }
+
+    cur2d = ggml_add_id(ctx0, cur2d, deltas, inp->t_ids);
+    res->add_input(std::move(inp));
+
+    return is_3d ? ggml_reshape_3d(ctx0, cur2d, cur->ne[0], cur->ne[1], cur->ne[2]) : cur2d;
 }
 
 ggml_tensor * llm_graph_context::build_hadamard_input(

@@ -569,6 +569,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
+        cur = build_platos(cur, il, LLAMA_PLATOS_LOCUS_FFN_OUT);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 

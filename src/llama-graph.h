@@ -4,7 +4,9 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-platos.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -184,6 +186,39 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
+};
+
+class llm_graph_input_platos : public llm_graph_input_i {
+public:
+    llm_graph_input_platos(
+            const llama_model * model,
+            const llama_adapter_platos * bank,
+            llama_platos_seq_state * seq_state,
+            float alpha,
+            float threshold,
+            bool use_gate)
+        : model(model), bank(bank), seq_state(seq_state), alpha(alpha), threshold(threshold), use_gate(use_gate) {}
+    virtual ~llm_graph_input_platos() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * t_deltas        = nullptr; // F32 [d, MAX_PATCHES + 1]
+    ggml_tensor * t_ids           = nullptr; // I32 [n_tokens, 1]
+    ggml_tensor * t_gate_subj_pos = nullptr; // I32 [MAX_PATCHES + 1]
+    ggml_tensor * t_gate_last_pos = nullptr; // I32 [MAX_PATCHES + 1]
+    ggml_tensor * t_gate_w_last   = nullptr; // F32 [d, 1]
+    ggml_tensor * t_gate_w_subj   = nullptr; // F32 [d, 1]
+    ggml_tensor * t_gate_bias     = nullptr; // F32 [1]
+    ggml_tensor * t_gate_thresh   = nullptr; // F32 [1]
+
+    const llama_model * model = nullptr;
+    const llama_adapter_platos * bank = nullptr;
+    llama_platos_seq_state * seq_state = nullptr;
+    float alpha = 0.75f;
+    float threshold = 0.0f;
+    bool  use_gate = false;
+    llama_platos_match_result scratch;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -900,6 +935,10 @@ struct llm_graph_params {
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
+    const llama_adapter_platos   * platos           = nullptr;
+    llama_platos_seq_state       * platos_seq_state = nullptr;
+    float                          platos_alpha     = 0.0f;
+    float                          platos_threshold = 0.0f;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
@@ -1010,6 +1049,8 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
+            platos == other.platos &&
+            (platos == nullptr || (platos->has_gate && std::isfinite(platos_threshold)) == (other.platos->has_gate && std::isfinite(other.platos_threshold))) &&
             cross == other.cross;
     }
 };
@@ -1177,6 +1218,10 @@ struct llm_graph_context {
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
+    const llama_adapter_platos   * platos;
+    llama_platos_seq_state       * platos_seq_state;
+    float                          platos_alpha;
+    float                          platos_threshold;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
@@ -1220,6 +1265,11 @@ struct llm_graph_context {
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
                      int   il) const;
+
+    ggml_tensor * build_platos(
+             ggml_tensor * cur,
+                     int   il,
+      llama_platos_locus   locus) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any
     ggml_tensor * build_hadamard_input(
