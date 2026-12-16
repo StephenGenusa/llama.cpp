@@ -260,8 +260,15 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        // trellis fork: trellis-coded weights at 1..6 bits in 16x16 tiles, read only by the trellis ops; frozen ids
+        GGML_TYPE_TRL1    = 44,
+        GGML_TYPE_TRL2    = 45,
+        GGML_TYPE_TRL3    = 46,
+        GGML_TYPE_TRL4    = 47,
+        GGML_TYPE_TRL5    = 48,
+        GGML_TYPE_TRL6    = 49,
         // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
-        // slots above upstream types; type_traits is sized to COUNT (146) with 44..141 unused.
+        // slots above upstream types; type_traits is sized to COUNT (146) with 50..141 unused.
         GGML_TYPE_PQ2_0 = 142,
         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
         GGML_TYPE_PQ1_0  = 144, // Prism-private Q1_0 codec at group 64
@@ -443,6 +450,9 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_TRELLIS,          // trellis fork: a coded linear (ggml_trellis_mul_mat)
+        GGML_OP_TRELLIS_GET_ROWS, // trellis fork: rows of a coded embedding (ggml_trellis_get_rows)
 
         GGML_OP_COUNT,
     };
@@ -1608,6 +1618,63 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // data
             struct ggml_tensor  * b); // row indices
+
+    // trellis fork: coded linear y = W x for a trellis weight w [K, N] and x F32 [K, T, ...]; result F32 [N, T, ...]
+    // s16 F16 [K/16], pre F32 [K], post F32 [N]; the gathers pin I32 [K] and pout I32 [N] may be NULL
+    // desc: rows_kind, rows_block, rows_shards, cols_kind, cols_block, cols_shards, nparts, parts...
+#define GGML_TRELLIS_MAX_PARTS 8
+    GGML_API struct ggml_tensor * ggml_trellis_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * s16,
+            struct ggml_tensor  * pre,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * pin,
+            struct ggml_tensor  * pout,
+            const int32_t       * desc,
+            int                   n_desc);
+
+    // trellis fork: the rows of a coded embedding w [K, N] listed in ids, in the original basis; result F32 [K, n_ids]
+    GGML_API struct ggml_tensor * ggml_trellis_get_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * s16,
+            struct ggml_tensor  * pre,
+            struct ggml_tensor  * post,
+            const int32_t       * desc,
+            int                   n_desc);
+
+    // trellis fork: one band [row0, row0 + w->ne[1]) of an embedding split in bands; gather I32 [n_vocab] maps a token to its banded row
+#define GGML_TRELLIS_BAND_ROW0 15
+    GGML_API struct ggml_tensor * ggml_trellis_get_rows_band(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * prev,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * gather,
+            int64_t               row0,
+            struct ggml_tensor  * s16,
+            struct ggml_tensor  * pre,
+            struct ggml_tensor  * post,
+            const int32_t       * desc,
+            int                   n_desc);
+
+    GGML_API bool ggml_is_trellis_type(enum ggml_type type);
+
+    // trellis fork: host helpers (ggml-trellis.cpp)
+    GGML_API bool ggml_trellis_desc_supported(int64_t K, int64_t N, const int32_t * desc, int n_desc);
+    GGML_API void ggml_trellis_decode_rows(enum ggml_type type, const void * data, int64_t K, int64_t n0, int64_t n_rows,
+                                           const ggml_fp16_t * s16, float * out);
+    GGML_API bool ggml_trellis_dequantize(enum ggml_type type, const void * data, int64_t K, int64_t N,
+                                          const ggml_fp16_t * s16, const float * pre, const float * post,
+                                          const int32_t * pin, const int32_t * pout, const int32_t * desc, int n_desc,
+                                          float * out);
+    GGML_API void ggml_trellis_rht(float * v, int64_t n, int block);
+    GGML_API bool ggml_trellis_hadfull_slice(float * v, int64_t n, const int32_t * parts, int nparts, int shards, int r,
+                                             bool inverse, const float * pre, const float * post, float * tmp);
+    GGML_API int ggml_trellis_hadfull_m(int64_t len);
 
     GGML_API struct ggml_tensor * ggml_get_rows_back(
             struct ggml_context * ctx,

@@ -799,6 +799,24 @@ struct llama_hadamard {
     llama_hadamard_rotations inv; // latent lookup table -> inverse transform
 };
 
+// trellis fork: a trellis-coded weight's side tensors and sides
+struct llama_trellis_weight {
+    ggml_tensor * s16  = nullptr; // F16 [K/16] block scales
+    ggml_tensor * pre  = nullptr; // F32 [K] input-side vector
+    ggml_tensor * post = nullptr; // F32 [N] output-side vector
+    ggml_tensor * pin  = nullptr; // I32 [K] input gather, optional
+    ggml_tensor * pout = nullptr; // I32 [N] output gather, optional
+    std::vector<int32_t> desc;    // trellis.desc.<w>: the sides
+};
+
+struct llama_trellis {
+    std::unordered_map<const ggml_tensor *, llama_trellis_weight> weights;
+    std::vector<ggml_tensor *> bands;
+    ggml_tensor * vocab_gather = nullptr;
+    std::vector<ggml_tensor *> embed_bands;
+    ggml_tensor * embed_gather = nullptr;
+};
+
 struct llama_rope_params {
     int32_t n_rot      = 0; // 0 if the layer has no RoPE
     int32_t n_offs     = 0; // first rotated dim in a cached K head
@@ -829,6 +847,14 @@ struct llama_model {
     llama_prec_policy prec_policy;
 
     llama_hadamard hdmd;
+
+    // trellis fork: the trellis-coded weights (empty for other models)
+    llama_trellis trellis;
+
+    const llama_trellis_weight * trellis_weight(const ggml_tensor * w) const {
+        const auto it = trellis.weights.find(w);
+        return it == trellis.weights.end() ? nullptr : &it->second;
+    }
 
     llama_weight_scales w_scales;
 
@@ -1145,6 +1171,13 @@ struct llama_model_base : public llama_model {
         int mtp;   // TENSOR_NOT_REQUIRED when the file holds only the trunk, TENSOR_SKIP when MTP is not loaded
     };
     nextn_flags_t nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe = LLM_TENSOR_ATTN_NORM) const;
+
+    // trellis fork: side tensors, banded lm_head, and banded embedding helpers
+    void create_trellis_sides(llama_model_loader & ml, const LLM_TN_IMPL & tn, ggml_tensor * w);
+    bool create_trellis_bands(int64_t n_embd, int64_t n_vocab);
+    bool create_trellis_embed_bands(int64_t n_embd, int64_t n_vocab);
+    bool create_trellis_banded(const char * key, llm_tensor tensor, const char * what, int64_t n_embd, int64_t n_vocab,
+            std::vector<ggml_tensor *> & bands, ggml_tensor *& gather);
 
     // helper: read the prism.hadamard metadata and record which weights are folded
     void load_hparams_hadamard(llama_model_loader & ml);

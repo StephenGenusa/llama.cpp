@@ -410,6 +410,9 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-ptq1_0-element-map.cpp LABEL behavior LINK ggml)
     llama_build_and_test(test-ptq1_0-cuda-dot.cpp LABEL behavior LINK ggml)
     llama_build_and_test(test-pq2-row-shapes.cpp LABEL behavior LINK ggml)
+    llama_build_and_test(test-trellis.cpp LABEL "main behavior backend" LINK ggml)
+    llama_build_and_test(test-trellis-metadata.cpp LABEL "main behavior" LINK llama ggml)
+    llama_build(test-trellis-model.cpp LINK llama ggml vendor::nlohmann)
 endif()
 
 # libmtmd

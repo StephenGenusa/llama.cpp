@@ -19,6 +19,7 @@
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
+#include "trellis.cuh"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -2019,6 +2020,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
+        }
+    }
+
+    // trellis fork: MLP chain and consecutive coded linears of one x as an input group
+    if (node->op == GGML_OP_TRELLIS && cuda_ctx->stream_context().concurrent_events.empty()) {
+        if (ggml_cuda_trellis_mlp_chain(cgraph, i) == 4) {
+            ggml_cuda_op_trellis_mlp_chain(*cuda_ctx, cgraph->nodes + i);
+            return 3;
+        }
+        const int n = ggml_cuda_trellis_group_size(cgraph, i);
+        if (n > 1) {
+            int outputs[TRELLIS_GROUP_MAX];
+            for (int j = 0; j < n; ++j) {
+                outputs[j] = i + j;
+            }
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, n)) {
+                ggml_cuda_op_trellis_group(*cuda_ctx, cgraph->nodes + i, n);
+                return n - 1;
+            }
         }
     }
 

@@ -83,6 +83,8 @@ struct llama_model_loader {
     bool no_alloc;
     bool load_mtp;
 
+    bool trellis_gpu_warned = false; // trellis fork: warned once that coded linears run on CPU
+
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {
