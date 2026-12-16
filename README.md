@@ -101,3 +101,14 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+## Incorporated Decoders and Licensing
+
+This unified fork builds on `llama.cpp` and incorporates low-bit quantization decoders and CUDA kernels from the following projects. All original licenses and notices are preserved in the repository:
+
+- [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) - Core LLM/MLLM inference engine and `ggml` library - MIT License ([LICENSE](LICENSE))
+- [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) - PrismML / Ternary Bonsai CPU and CUDA decoders (`PTQ1_0`, `PQ2_0`, `PQ1_0`, `PQ2_0M` KV cache) and Hadamard-folded weight support - MIT License ([LICENSE](LICENSE))
+- [nari-labs/nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp) - NariQ trellis decoders (`TRL1`-`TRL6`, `GGML_OP_TRELLIS`, `GGML_OP_TRELLIS_GET_ROWS`) and vendored CUDA `libtrellis` - MIT License (`llama.cpp` integration, [LICENSE](LICENSE)) and Apache License 2.0 (`libtrellis`, [ggml/src/ggml-cuda/libtrellis/LICENSE](ggml/src/ggml-cuda/libtrellis/LICENSE))
+- [turbo-tan/tqllm](https://github.com/turbo-tan/tqllm) - FITQ CUDA dense INT8 MMA/cuBLASLt and mixed-bit MoE expert kernels (`ggml/src/ggml-cuda/libfitq/`) - Apache License 2.0, Copyright 2026 David Y. Tan (turbo-tan) ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE))
+- [Morrowmake/fitq](https://github.com/Morrowmake/fitq) - FITQ format specification, reference ring/tile decoder (`ggml/src/ggml-fitq.cpp`), `.fitq` container reader (`convert_fitq_to_gguf.py`), and `FORMAT.md` section 6.8 conformance test vectors (`tests/test-fitq.cpp`) - Code under Apache License 2.0, Copyright 2026 Morrowmake ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE)); `FORMAT.md` specification and section 6.8 test vectors under CC BY 4.0 ([licenses/LICENSE-fitq-CC-BY-4.0.txt](licenses/LICENSE-fitq-CC-BY-4.0.txt))
+- Upstream bundled third-party components in [licenses/](licenses/) (`nlohmann/json` MIT, `shaderc` Apache 2.0, `cpp-httplib` MIT, `wuffs` Apache 2.0/MIT, `miniaudio` Public Domain, `subprocess.h` Public Domain)
