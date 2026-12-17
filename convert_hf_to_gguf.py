@@ -311,6 +311,18 @@ def main() -> None:
             if args.mtp:
                 model_class.mtp_only = True
 
+        # native_trellis exports keep their trellis codes; only dense Qwen3.5 text conversion handles them
+        if model_type == ModelType.TEXT and (hparams.get("quantization_config") or {}).get("quant_method") == "native_trellis":
+            from conversion.qwen import Qwen3_5TextModel
+            from conversion.trellis import TrellisQwen35Model
+            if model_class is not Qwen3_5TextModel:
+                logger.error(f"native_trellis exports are supported only for Qwen3.5 dense text models, not {hparams.get('architectures')}")
+                sys.exit(1)
+            if args.mtp:
+                logger.error("--mtp is not supported for native_trellis exports, they carry no MTP block")
+                sys.exit(1)
+            model_class = TrellisQwen35Model
+
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
                                      eager=args.no_lazy,
