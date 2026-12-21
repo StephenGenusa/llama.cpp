@@ -3095,6 +3095,44 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--platos-alpha-schedule"}, "{fixed,power,linear,sigmoid}",
+        "override 1-pass gate alpha schedule for --platos-bank (default: bank metadata)",
+        [](common_params & params, const std::string & value) {
+            if (value == "fixed") {
+                params.platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+            } else if (value == "power") {
+                params.platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_POWER;
+            } else if (value == "linear") {
+                params.platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_LINEAR;
+            } else if (value == "sigmoid") {
+                params.platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID;
+            } else {
+                throw std::invalid_argument("invalid value for --platos-alpha-schedule: " + value);
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--platos-alpha-gamma"}, "N",
+        "override exponent gamma for --platos-alpha-schedule power (default: bank metadata or 0.5)",
+        [](common_params & params, const std::string & value) {
+            params.platos_alpha_gamma = std::stof(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--platos-tiered-case"},
+        "enable v0.12.1 tiered case-sensitivity entity matching for --platos-bank",
+        [](common_params & params) {
+            params.platos_tiered_case = 1;
+        }
+    ));
+    add_opt(common_arg(
+        {"--no-platos-tiered-case"},
+        "disable v0.12.1 tiered case-sensitivity entity matching for --platos-bank",
+        [](common_params & params) {
+            params.platos_tiered_case = 0;
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

@@ -50,6 +50,7 @@ static std::string write_tiny_llama_gguf(const fs::path & path, uint32_t n_embd,
         "five", "six", "seven", "eight", "nine", "ten", "red", "blue", "green", "gold",
         "north", "south", "east", "west", "cat", "dog", "sun", "moon", "star", "sky",
         "rock", "tree", "wind", "rain",
+        " albert", " einstein", " New", " World", " new", " world",
     };
     const uint32_t n_vocab = (uint32_t) toks.size();
     std::vector<float> scores(n_vocab, 0.0f);
@@ -143,6 +144,11 @@ struct synthetic_bank_opts {
     std::vector<float> gate_w_last;
     std::vector<float> gate_w_subj;
     std::vector<float> raw_deltas; // [n_subjects * d]
+    std::string alpha_schedule;    // empty = omit key (legacy v1)
+    float alpha_gamma = std::numeric_limits<float>::quiet_NaN();
+    int tiered_case = -1;          // -1 = omit key, 0 = false, 1 = true
+    std::vector<uint8_t> subject_flags;
+    std::vector<uint8_t> alias_flags;
 };
 
 static std::string write_synthetic_bank(const fs::path & path, const synthetic_bank_opts & o) {
@@ -159,6 +165,21 @@ static std::string write_synthetic_bank(const fs::path & path, const synthetic_b
     gguf_set_val_f32(ctx, "platos.alpha", o.alpha);
     gguf_set_val_f32(ctx, "platos.confidence_threshold", o.threshold);
     gguf_set_val_bool(ctx, "platos.has_gate", o.has_gate);
+    if (!o.alpha_schedule.empty()) {
+        gguf_set_val_str(ctx, "platos.alpha_schedule", o.alpha_schedule.c_str());
+    }
+    if (!std::isnan(o.alpha_gamma)) {
+        gguf_set_val_f32(ctx, "platos.alpha_gamma", o.alpha_gamma);
+    }
+    if (o.tiered_case >= 0) {
+        gguf_set_val_bool(ctx, "platos.tiered_case", o.tiered_case != 0);
+    }
+    if (!o.subject_flags.empty()) {
+        gguf_set_arr_data(ctx, "platos.subject_flags", GGUF_TYPE_UINT8, o.subject_flags.data(), o.subject_flags.size());
+    }
+    if (!o.alias_flags.empty()) {
+        gguf_set_arr_data(ctx, "platos.alias_flags", GGUF_TYPE_UINT8, o.alias_flags.data(), o.alias_flags.size());
+    }
 
     std::vector<const char *> subj_ptrs;
     for (const auto & s : o.subjects) {
@@ -869,6 +890,249 @@ static void test_backend_parity() {
     check_cond(tested > 0, "at least one backend tested");
 }
 
+// 7. v0.12.1 converter: alpha_schedule, alpha_gamma, tiered_case, denylist/min_length flags, int4 zero-scale clamp, --gate auto
+static void test_v012_converter(const fs::path & tmp, const llama_model * model64) {
+    std::printf("[Test 7] v0.12.1 converter (alpha_schedule, tiered_case, flags, int4 zero-scale, --gate auto)\n");
+
+    const fs::path conv_py = fs::path(__FILE__).parent_path().parent_path() / "convert_platos_bank_to_gguf.py";
+    const fs::path banks_dir = tmp / "banks";
+    const fs::path gates_dir = tmp / "gates";
+    fs::create_directories(banks_dir);
+    fs::create_directories(gates_dir);
+
+    const fs::path bank_npz = banks_dir / "R_tiny64_L1_procrustes_int4_abcdef.npz";
+    const fs::path gate_npz = gates_dir / "G_R_tiny64_L1_inhook.npz";
+    const fs::path out_gguf = tmp / "v012_converted.platos.gguf";
+
+    // Subjects cover: single-word cased ("Paris"), multi-word proper ("Albert Einstein"),
+    // all-common-word title ("New World"), stopword ("capital"), short ("in")
+    // Include an int4 scale underflow (0.0 in fp16) to verify 0.12.1 clamp to 1.0
+    const std::string py_cmd =
+        "python3 -c 'import json, numpy as np; "
+        "n=5; d=64; "
+        "vecs=np.full((n, 32), 0x99, dtype=np.uint8); "
+        "scls=np.full((n, 1), 0.25, dtype=np.float16); scls[0, 0] = np.float16(0.0); "
+        "meta={\"aliases\": {\"paris\": \"Paris\", \"The Capital\": \"capital\"}, "
+        "\"method\": \"procrustes\", \"catalog_name\": \"testcat\", \"mix_hash\": \"abcdef\"}; "
+        "np.savez(\"" + bank_npz.string() + "\", "
+        "subject_bank_kind=np.array(\"subject_delta_bank\"), storage=np.array(\"int4\"), "
+        "subjects=np.array(json.dumps([\"Paris\", \"Albert Einstein\", \"New World\", \"capital\", \"in\"])), "
+        "recipient_layer=np.array(1, dtype=np.int64), hidden_size=np.array(d, dtype=np.int64), "
+        "alpha=np.array(0.80, dtype=np.float64), confidence_threshold=np.array(0.70, dtype=np.float64), "
+        "donor_model=np.array(\"d\"), recipient_model=np.array(\"r\"), donor_layer=np.array(1, dtype=np.int64), "
+        "metadata=np.array(json.dumps(meta)), vectors=vecs, scales=scls); "
+        "np.savez(\"" + gate_npz.string() + "\", gate_kind=np.array(\"inhook_uncertainty_gate\"), "
+        "w_last=np.zeros(d, dtype=np.float32), w_subj=np.zeros(d, dtype=np.float32), "
+        "bias=np.array(0.25, dtype=np.float64), layer=np.array(1, dtype=np.int64), hidden_size=np.array(d, dtype=np.int64))' "
+        "&& python3 \"" + conv_py.string() + "\" \"" + bank_npz.string() + "\" -o \"" + out_gguf.string() + "\" "
+        "--gate auto --alpha-schedule power --alpha-gamma 0.5 --tiered-case";
+
+    const int rc = std::system(py_cmd.c_str());
+    check_cond(rc == 0, "v0.12.1 convert_platos_bank_to_gguf.py exited 0");
+    if (rc != 0) return;
+
+    llama_adapter_platos * b = llama_adapter_platos_init(model64, out_gguf.string().c_str());
+    check_cond(b != nullptr, "C++ loads v0.12.1 converted .platos.gguf");
+    if (!b) return;
+
+    check_cond(b->has_gate, "v0.12.1 --gate auto discovered companion G_R_tiny64_L1_inhook.npz");
+    check_cond(b->default_alpha_schedule == LLAMA_PLATOS_ALPHA_SCHEDULE_POWER, "v0.12.1 alpha_schedule=power loaded");
+    check_cond(std::fabs(b->default_alpha_gamma - 0.5f) < 1e-6f, "v0.12.1 alpha_gamma=0.5 loaded");
+    check_cond(b->default_tiered_case == true, "v0.12.1 tiered_case=true loaded");
+
+    // Verify int4 zero-scale was clamped to 1.0 (nibble 9 -> 9-8 = +1 -> 1 * 1.0 * 1.0 = 1.0)
+    std::vector<float> row0(64, 0.0f);
+    b->decode_row(0, 1.0f, row0.data());
+    check_cond(std::fabs(row0[0] - 1.0f) < 1e-4f, "v0.12.1 int4 fp16 zero-scale clamped to 1.0");
+
+    // Verify denylist ("capital") and short ("in") are skipped from matching
+    const llama_vocab & vocab = model64->vocab;
+    auto run_m = [&](const std::vector<llama_token> & toks, bool tiered) {
+        llama_ubatch ub = {};
+        ub.n_tokens = (uint32_t) toks.size();
+        std::vector<llama_token> tcopy = toks;
+        std::vector<llama_pos> pos(toks.size());
+        for (size_t i = 0; i < toks.size(); ++i) pos[i] = (llama_pos) i;
+        ub.token = tcopy.data();
+        ub.pos   = pos.data();
+        llama_platos_match_result mr;
+        b->match_ubatch(vocab, ub, 1.0f, nullptr, mr, tiered);
+        return mr;
+    };
+
+    // "capital" (5) and "in" (24) must NOT match (denylist / min_length=3)
+    check_cond(run_m({ 1, 5, 24 }, true).n_patches == 0, "v0.12.1 stopword 'capital' and short 'in' skipped");
+    // "New World" (66, 67) matches exact case; "new world" (68, 69) blocked under tiered_case=true
+    check_cond(run_m({ 1, 66, 67 }, true).n_patches == 1, "v0.12.1 tiered_case matches exact 'New World'");
+    check_cond(run_m({ 1, 68, 69 }, true).n_patches == 0, "v0.12.1 tiered_case blocks lowercase 'new world'");
+    check_cond(run_m({ 1, 68, 69 }, false).n_patches == 1, "v0.12.1 tiered_case=false matches lowercase 'new world'");
+    // Unambiguous multi-word proper name "Albert Einstein" matches lowercase "albert einstein" (64, 65) even under tiered_case=true
+    check_cond(run_m({ 1, 64, 65 }, true).n_patches == 1, "v0.12.1 tiered_case matches lowercase 'albert einstein'");
+    // 0.12.1 collision fix: canonical "Paris" (exact) + lowercase alias "paris" (case-insensitive) -> lowercase "paris" (16) MUST match!
+    check_cond(run_m({ 1, 16 }, true).n_patches == 1, "v0.12.1 collision fix preserves case-insensitive 'paris' alias");
+
+    llama_adapter_platos_free(b);
+}
+
+// 8. v0.12.1 tiered_case standalone single-word exact matching & malformed metadata security
+static void test_v012_tiered_case_and_security(const fs::path & tmp, const llama_model * model64) {
+    std::printf("[Test 8] v0.12.1 tiered_case single-word exact + malformed schedule/gamma/flags rejection\n");
+
+    // Single-word cased subject "Paris" with NO lowercase alias -> blocks "paris" under tiered_case=true
+    {
+        synthetic_bank_opts o;
+        o.subjects = { "Paris", "Albert Einstein" };
+        o.subject_flags = { 1, 0 }; // Paris requires exact case; Albert Einstein does not
+        o.tiered_case = 1;
+        const std::string p = write_synthetic_bank(tmp / "tiered_exact_only.platos.gguf", o);
+        llama_adapter_platos * b = llama_adapter_platos_init(model64, p.c_str());
+        check_cond(b != nullptr, "load tiered_case bank");
+        if (b) {
+            const llama_vocab & vocab = model64->vocab;
+            auto match_toks = [&](std::vector<llama_token> toks, bool tc) {
+                llama_ubatch ub = {};
+                ub.n_tokens = (uint32_t) toks.size();
+                std::vector<llama_pos> pos(toks.size());
+                for (size_t i = 0; i < toks.size(); ++i) pos[i] = (llama_pos) i;
+                ub.token = toks.data();
+                ub.pos   = pos.data();
+                llama_platos_match_result mr;
+                b->match_ubatch(vocab, ub, 1.0f, nullptr, mr, tc);
+                return mr.n_patches;
+            };
+            check_cond(match_toks({ 1, 7 }, true) == 1, "tiered_case=true matches exact 'Paris'");
+            check_cond(match_toks({ 1, 16 }, true) == 0, "tiered_case=true rejects lowercase 'paris'");
+            check_cond(match_toks({ 1, 16 }, false) == 1, "tiered_case=false matches lowercase 'paris'");
+            llama_adapter_platos_free(b);
+        }
+    }
+
+    // Security: invalid alpha_schedule, negative/Inf alpha_gamma, mismatched subject_flags length
+    {
+        synthetic_bank_opts o;
+        o.alpha_schedule = "bogus";
+        const std::string p = write_synthetic_bank(tmp / "bad_sched.platos.gguf", o);
+        llama_adapter_platos * b = llama_adapter_platos_init(model64, p.c_str());
+        check_cond(b == nullptr, "invalid platos.alpha_schedule must be rejected");
+        llama_adapter_platos_free(b);
+    }
+    {
+        synthetic_bank_opts o;
+        o.alpha_schedule = "power";
+        o.alpha_gamma = -0.5f;
+        const std::string p = write_synthetic_bank(tmp / "bad_gamma.platos.gguf", o);
+        llama_adapter_platos * b = llama_adapter_platos_init(model64, p.c_str());
+        check_cond(b == nullptr, "negative platos.alpha_gamma must be rejected");
+        llama_adapter_platos_free(b);
+    }
+    {
+        synthetic_bank_opts o;
+        o.subject_flags = { 1 }; // length 1 != 2 subjects
+        const std::string p = write_synthetic_bank(tmp / "bad_flags.platos.gguf", o);
+        llama_adapter_platos * b = llama_adapter_platos_init(model64, p.c_str());
+        check_cond(b == nullptr, "mismatched platos.subject_flags length must be rejected");
+        llama_adapter_platos_free(b);
+    }
+}
+
+// 9. v0.12.1 1-pass continuous alpha_schedule (power, linear, sigmoid) via llama_set_adapter_platos_ext + llama_decode
+static void test_v012_alpha_schedules(const fs::path & tmp, const llama_model * model64) {
+    std::printf("[Test 9] v0.12.1 1-pass alpha_schedule (power, linear, sigmoid, zero-u safety)\n");
+
+    // Zero gate weights so p1 = clamp(bias, 0, 1) is exact and independent of hidden activations
+    auto eval_sched = [&](float bias, float alpha, float bank_thresh, float thresh, llama_platos_alpha_schedule sched, float gamma, std::vector<float> & out_lg) {
+        synthetic_bank_opts o;
+        o.layer = 1;
+        o.d = 64;
+        o.storage = "fp32";
+        o.alpha = 1.0f;
+        o.threshold = bank_thresh;
+        o.has_gate = true;
+        o.gate_bias = bias;
+        o.gate_w_last.assign(64, 0.0f);
+        o.gate_w_subj.assign(64, 0.0f);
+        o.raw_deltas.assign(2 * 64, 1.0f);
+        const std::string p = write_synthetic_bank(tmp / "sched_test.platos.gguf", o);
+        llama_adapter_platos * bank = llama_adapter_platos_init(model64, p.c_str());
+        check_cond(bank != nullptr, "load schedule bank");
+        if (!bank) return;
+
+        auto cparams = llama_context_default_params();
+        cparams.n_ctx = 64; cparams.n_batch = 16; cparams.n_ubatch = 16;
+        llama_context * ctx = llama_init_from_model(const_cast<llama_model *>(model64), cparams);
+        check_cond(ctx != nullptr, "create ctx for schedule test");
+        if (!ctx) { llama_adapter_platos_free(bank); return; }
+
+        llama_platos_params pp = llama_platos_default_params();
+        pp.alpha_override          = alpha;
+        pp.threshold_override      = thresh;
+        pp.alpha_schedule_override = sched;
+        pp.alpha_gamma_override    = gamma;
+        check_cond(llama_set_adapter_platos_ext(ctx, bank, pp) == 0, "attach bank with alpha_schedule");
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model64));
+        std::vector<llama_token> toks = { 1, 4, 7, 8 }; // "<s>The Paris is"
+        llama_batch batch = llama_batch_get_one(toks.data(), (int32_t) toks.size());
+        check_cond(llama_decode(ctx, batch) == 0, "llama_decode with schedule");
+        const float * lg = llama_get_logits_ith(ctx, (int32_t) toks.size() - 1);
+        out_lg.assign(lg, lg + n_vocab);
+
+        // Second call tests graph reuse with continuous schedule
+        llama_memory_clear(llama_get_memory(ctx), true);
+        check_cond(llama_decode(ctx, batch) == 0, "llama_decode reused-graph with schedule");
+        const float * lg2 = llama_get_logits_ith(ctx, (int32_t) toks.size() - 1);
+        float rdiff = 0.0f;
+        for (int i = 0; i < n_vocab; ++i) rdiff = std::max(rdiff, std::fabs(lg2[i] - out_lg[i]));
+        check_cond(rdiff < 1e-5f, "reused-graph schedule call 2 matches call 1");
+
+        llama_free(ctx);
+        llama_adapter_platos_free(bank);
+    };
+
+    auto max_abs_diff = [](const std::vector<float> & a, const std::vector<float> & b) {
+        float m = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+        return m;
+    };
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    // With p1 = 0.36 -> u = 0.64:
+    //   power(gamma=0.5) => eff_a = 1.0 * sqrt(0.64) = 0.80
+    //   linear           => eff_a = 1.0 * 0.64       = 0.64
+    //   power(gamma=2.0) => eff_a = 1.0 * 0.64^2     = 0.4096
+    //   sigmoid(mid=0.7) => eff_a = 1.0 / (1 + exp(-8*(0.7-0.36)))
+    //   sigmoid(mid=0.5) => eff_a = 1.0 / (1 + exp(-8*(0.5-0.36))) when bank threshold is NaN
+    std::vector<float> lg_pow05, lg_ref080, lg_lin, lg_ref064, lg_pow2, lg_ref04096;
+    std::vector<float> lg_sig7, lg_refsig7, lg_sig5, lg_refsig5, lg_zero, lg_base;
+    eval_sched(0.36f, 1.0f, 0.70f, 0.70f, LLAMA_PLATOS_ALPHA_SCHEDULE_POWER,   0.5f, lg_pow05);
+    eval_sched(0.36f, 0.80f, 0.70f, -1.0f, LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED,  0.5f, lg_ref080);
+    check_cond(max_abs_diff(lg_pow05, lg_ref080) < 1e-4f, "v0.12.1 power(gamma=0.5) matches exact sqrt(1-p1) scaling");
+
+    eval_sched(0.36f, 1.0f, 0.70f, 0.70f, LLAMA_PLATOS_ALPHA_SCHEDULE_LINEAR,  0.5f, lg_lin);
+    eval_sched(0.36f, 0.64f, 0.70f, -1.0f, LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED,  0.5f, lg_ref064);
+    check_cond(max_abs_diff(lg_lin, lg_ref064) < 1e-4f, "v0.12.1 linear matches exact (1-p1) scaling");
+
+    eval_sched(0.36f, 1.0f, 0.70f, 0.70f, LLAMA_PLATOS_ALPHA_SCHEDULE_POWER,   2.0f, lg_pow2);
+    eval_sched(0.36f, 0.4096f, 0.70f, -1.0f, LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED, 0.5f, lg_ref04096);
+    check_cond(max_abs_diff(lg_pow2, lg_ref04096) < 1e-4f, "v0.12.1 power(gamma=2.0) matches exact (1-p1)^2 scaling");
+
+    const float sig7_a = 1.0f / (1.0f + std::exp(-8.0f * (0.70f - 0.36f)));
+    eval_sched(0.36f, 1.0f, 0.70f, qnan, LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID, 0.5f, lg_sig7);
+    eval_sched(0.36f, sig7_a, 0.70f, -1.0f, LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED, 0.5f, lg_refsig7);
+    check_cond(max_abs_diff(lg_sig7, lg_refsig7) < 1e-4f, "v0.12.1 sigmoid(bank mid=0.70) matches exact sigmoid(8*(0.70-p1))");
+
+    const float sig5_a = 1.0f / (1.0f + std::exp(-8.0f * (0.50f - 0.36f)));
+    eval_sched(0.36f, 1.0f, qnan, qnan, LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID, 0.5f, lg_sig5);
+    eval_sched(0.36f, sig5_a, qnan, -1.0f, LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED, 0.5f, lg_refsig5);
+    check_cond(max_abs_diff(lg_sig5, lg_refsig5) < 1e-4f, "v0.12.1 sigmoid(NaN bank threshold -> mid=0.50) matches exact sigmoid(8*(0.50-p1))");
+
+    // p1 = 1.0 -> u = 0.0: power(gamma=2.0) must produce ZERO delta (no NaN from log(0)!) and match baseline
+    eval_sched(1.0f, 1.0f, 0.70f, 0.70f, LLAMA_PLATOS_ALPHA_SCHEDULE_POWER, 2.0f, lg_zero);
+    eval_sched(1.0f, 0.0f, 0.70f, -1.0f, LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED, 0.5f, lg_base);
+    check_cond(max_abs_diff(lg_zero, lg_base) < 1e-5f, "v0.12.1 power(gamma=2.0) at p1=1.0 (u=0) produces zero delta without NaN");
+}
+
 int main() {
     ggml_backend_load_all();
     llama_backend_init();
@@ -892,6 +1156,9 @@ int main() {
         test_match_ubatch(tmp, model64);
         test_reused_graph_1pass_gate(tmp, model64);
         test_common_init_bad_bank(m64_path);
+        test_v012_converter(tmp, model64);
+        test_v012_tiered_case_and_security(tmp, model64);
+        test_v012_alpha_schedules(tmp, model64);
     }
     test_backend_parity();
 

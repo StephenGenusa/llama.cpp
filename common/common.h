@@ -569,9 +569,12 @@ struct common_params {
 
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
-    std::string platos_bank_path;                                       // path to .platos.gguf SubjectDeltaBank
-    float       platos_alpha     = std::numeric_limits<float>::quiet_NaN(); // NaN = use bank default
-    float       platos_threshold = std::numeric_limits<float>::quiet_NaN(); // NaN = use bank default, < 0 = ungated
+    std::string                 platos_bank_path;                                                 // path to .platos.gguf SubjectDeltaBank
+    float                       platos_alpha          = std::numeric_limits<float>::quiet_NaN();  // NaN = use bank default
+    float                       platos_threshold      = std::numeric_limits<float>::quiet_NaN();  // NaN = use bank default, < 0 = ungated
+    llama_platos_alpha_schedule platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_DEFAULT;      // DEFAULT = use bank default
+    float                       platos_alpha_gamma    = std::numeric_limits<float>::quiet_NaN();  // NaN = use bank default
+    int32_t                     platos_tiered_case    = -1;                                       // -1 = bank default, 0 = off, 1 = on
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector

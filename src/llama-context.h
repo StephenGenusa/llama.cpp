@@ -159,6 +159,10 @@ struct llama_context {
                                  float   alpha_override,
                                  float   threshold_override);
 
+    bool set_adapter_platos_ext(
+            const llama_adapter_platos * adapter,
+                  llama_platos_params    params);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -370,9 +374,13 @@ private:
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
 
-    const llama_adapter_platos * platos           = nullptr;
-    float                        platos_alpha     = 0.0f;
-    float                        platos_threshold = 0.0f;
+    const llama_adapter_platos * platos                = nullptr;
+    float                        platos_alpha          = 0.0f;
+    float                        platos_threshold      = 0.0f;
+    llama_platos_alpha_schedule  platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+    float                        platos_alpha_gamma    = 0.5f;
+    bool                         platos_tiered_case    = false;
+    bool                         platos_gate_enabled   = false;
     mutable llama_platos_seq_state platos_seq_state;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably

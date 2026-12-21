@@ -2131,22 +2131,55 @@ bool llama_context::set_adapter_platos(
         const llama_adapter_platos * adapter,
                              float   alpha_override,
                              float   threshold_override) {
+    llama_platos_params params = llama_platos_default_params();
+    params.alpha_override     = alpha_override;
+    params.threshold_override = threshold_override;
+    return set_adapter_platos_ext(adapter, params);
+}
+
+bool llama_context::set_adapter_platos_ext(
+        const llama_adapter_platos * adapter,
+              llama_platos_params    params) {
     if (adapter == nullptr) {
-        platos = nullptr;
+        platos                = nullptr;
         platos_seq_state.clear();
-        platos_alpha     = 0.0f;
-        platos_threshold = std::numeric_limits<float>::quiet_NaN();
-        sched_need_reserve = true;
+        platos_alpha          = 0.0f;
+        platos_threshold      = std::numeric_limits<float>::quiet_NaN();
+        platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+        platos_alpha_gamma    = 0.5f;
+        platos_tiered_case    = false;
+        platos_gate_enabled   = false;
+        sched_need_reserve    = true;
         return true;
     }
 
-    if (!std::isnan(alpha_override) && !std::isfinite(alpha_override)) {
+    if (!std::isnan(params.alpha_override) && !std::isfinite(params.alpha_override)) {
         LLAMA_LOG_ERROR("%s: non-finite platos alpha_override\n", __func__);
         return false;
     }
-    if (!std::isnan(threshold_override) && !std::isfinite(threshold_override)) {
+    if (!std::isnan(params.threshold_override) && !std::isfinite(params.threshold_override)) {
         LLAMA_LOG_ERROR("%s: non-finite platos threshold_override\n", __func__);
         return false;
+    }
+    if (!std::isnan(params.alpha_gamma_override) &&
+        (!std::isfinite(params.alpha_gamma_override) || params.alpha_gamma_override < 0.0f)) {
+        LLAMA_LOG_ERROR("%s: invalid platos alpha_gamma_override=%g\n", __func__, params.alpha_gamma_override);
+        return false;
+    }
+    if (params.tiered_case_override < -1 || params.tiered_case_override > 1) {
+        LLAMA_LOG_ERROR("%s: invalid platos tiered_case_override=%d\n", __func__, params.tiered_case_override);
+        return false;
+    }
+    switch (params.alpha_schedule_override) {
+        case LLAMA_PLATOS_ALPHA_SCHEDULE_DEFAULT:
+        case LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED:
+        case LLAMA_PLATOS_ALPHA_SCHEDULE_POWER:
+        case LLAMA_PLATOS_ALPHA_SCHEDULE_LINEAR:
+        case LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID:
+            break;
+        default:
+            LLAMA_LOG_ERROR("%s: invalid platos alpha_schedule_override=%d\n", __func__, (int) params.alpha_schedule_override);
+            return false;
     }
 
     const auto & hparams = model.hparams;
@@ -2171,13 +2204,25 @@ bool llama_context::set_adapter_platos(
 
     platos = adapter;
     platos_seq_state.clear();
-    platos_alpha = std::isnan(alpha_override) ? adapter->default_alpha : alpha_override;
-    if (std::isnan(threshold_override)) {
+    platos_alpha = std::isnan(params.alpha_override) ? adapter->default_alpha : params.alpha_override;
+    platos_alpha_schedule = (params.alpha_schedule_override == LLAMA_PLATOS_ALPHA_SCHEDULE_DEFAULT)
+        ? adapter->default_alpha_schedule
+        : params.alpha_schedule_override;
+    platos_alpha_gamma = std::isnan(params.alpha_gamma_override) ? adapter->default_alpha_gamma : params.alpha_gamma_override;
+    platos_tiered_case = (params.tiered_case_override < 0)
+        ? adapter->default_tiered_case
+        : (params.tiered_case_override != 0);
+
+    if (std::isnan(params.threshold_override)) {
         platos_threshold = adapter->default_threshold;
-    } else if (threshold_override < 0.0f) {
+        platos_gate_enabled = adapter->has_gate &&
+            (platos_alpha_schedule != LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED || std::isfinite(platos_threshold));
+    } else if (params.threshold_override < 0.0f) {
         platos_threshold = std::numeric_limits<float>::quiet_NaN();
+        platos_gate_enabled = false;
     } else {
-        platos_threshold = threshold_override;
+        platos_threshold = params.threshold_override;
+        platos_gate_enabled = adapter->has_gate;
     }
 
     sched_need_reserve = true;
@@ -3513,10 +3558,14 @@ llm_graph_params llama_context::graph_params(
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
-        /*.platos           =*/ platos,
-        /*.platos_seq_state =*/ &platos_seq_state,
-        /*.platos_alpha     =*/ platos_alpha,
-        /*.platos_threshold =*/ platos_threshold,
+        /*.platos                =*/ platos,
+        /*.platos_seq_state      =*/ &platos_seq_state,
+        /*.platos_alpha          =*/ platos_alpha,
+        /*.platos_threshold      =*/ platos_threshold,
+        /*.platos_alpha_schedule =*/ platos_alpha_schedule,
+        /*.platos_alpha_gamma    =*/ platos_alpha_gamma,
+        /*.platos_tiered_case    =*/ platos_tiered_case,
+        /*.platos_gate_enabled   =*/ platos_gate_enabled,
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
@@ -5414,6 +5463,17 @@ void llama_adapter_platos_free(llama_adapter_platos * adapter) {
     delete adapter;
 }
 
+struct llama_platos_params llama_platos_default_params(void) {
+    struct llama_platos_params params = {
+        /*.alpha_override          =*/ std::numeric_limits<float>::quiet_NaN(),
+        /*.threshold_override      =*/ std::numeric_limits<float>::quiet_NaN(),
+        /*.alpha_schedule_override =*/ LLAMA_PLATOS_ALPHA_SCHEDULE_DEFAULT,
+        /*.alpha_gamma_override    =*/ std::numeric_limits<float>::quiet_NaN(),
+        /*.tiered_case_override    =*/ -1,
+    };
+    return params;
+}
+
 int32_t llama_set_adapter_platos(
         llama_context * ctx,
  const llama_adapter_platos * adapter,
@@ -5423,6 +5483,16 @@ int32_t llama_set_adapter_platos(
         return -1;
     }
     return ctx->set_adapter_platos(adapter, alpha_override, threshold_override) ? 0 : -1;
+}
+
+int32_t llama_set_adapter_platos_ext(
+        llama_context * ctx,
+ const llama_adapter_platos * adapter,
+        llama_platos_params   params) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->set_adapter_platos_ext(adapter, params) ? 0 : -1;
 }
 
 //

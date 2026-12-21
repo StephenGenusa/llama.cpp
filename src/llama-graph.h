@@ -196,8 +196,12 @@ public:
             llama_platos_seq_state * seq_state,
             float alpha,
             float threshold,
+            llama_platos_alpha_schedule alpha_schedule,
+            float alpha_gamma,
+            bool tiered_case,
             bool use_gate)
-        : model(model), bank(bank), seq_state(seq_state), alpha(alpha), threshold(threshold), use_gate(use_gate) {}
+        : model(model), bank(bank), seq_state(seq_state), alpha(alpha), threshold(threshold),
+          alpha_schedule(alpha_schedule), alpha_gamma(alpha_gamma), tiered_case(tiered_case), use_gate(use_gate) {}
     virtual ~llm_graph_input_platos() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -217,6 +221,9 @@ public:
     llama_platos_seq_state * seq_state = nullptr;
     float alpha = 0.75f;
     float threshold = 0.0f;
+    llama_platos_alpha_schedule alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+    float alpha_gamma = 0.5f;
+    bool  tiered_case = false;
     bool  use_gate = false;
     llama_platos_match_result scratch;
 };
@@ -936,10 +943,14 @@ struct llm_graph_params {
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
-    const llama_adapter_platos   * platos           = nullptr;
-    llama_platos_seq_state       * platos_seq_state = nullptr;
-    float                          platos_alpha     = 0.0f;
-    float                          platos_threshold = 0.0f;
+    const llama_adapter_platos   * platos                = nullptr;
+    llama_platos_seq_state       * platos_seq_state      = nullptr;
+    float                          platos_alpha          = 0.0f;
+    float                          platos_threshold      = 0.0f;
+    llama_platos_alpha_schedule    platos_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+    float                          platos_alpha_gamma    = 0.5f;
+    bool                           platos_tiered_case    = false;
+    bool                           platos_gate_enabled   = false;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
@@ -1051,7 +1062,11 @@ struct llm_graph_params {
             cvec  == other.cvec  &&
             loras == other.loras &&
             platos == other.platos &&
-            (platos == nullptr || (platos->has_gate && std::isfinite(platos_threshold)) == (other.platos->has_gate && std::isfinite(other.platos_threshold))) &&
+            (platos == nullptr || (
+                platos_gate_enabled == other.platos_gate_enabled &&
+                platos_alpha_schedule == other.platos_alpha_schedule &&
+                platos_alpha_gamma == other.platos_alpha_gamma &&
+                platos_tiered_case == other.platos_tiered_case)) &&
             cross == other.cross;
     }
 };
@@ -1223,6 +1238,10 @@ struct llm_graph_context {
     llama_platos_seq_state       * platos_seq_state;
     float                          platos_alpha;
     float                          platos_threshold;
+    llama_platos_alpha_schedule    platos_alpha_schedule;
+    float                          platos_alpha_gamma;
+    bool                           platos_tiered_case;
+    bool                           platos_gate_enabled;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;

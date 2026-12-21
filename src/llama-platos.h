@@ -18,6 +18,9 @@ struct llama_vocab;
 
 static constexpr int32_t LLAMA_PLATOS_MAX_PATCHES = 32;
 
+static constexpr uint8_t LLAMA_PLATOS_ENTRY_EXACT_CASE = 0x01;
+static constexpr uint8_t LLAMA_PLATOS_ENTRY_SKIP_MATCH = 0x02;
+
 enum llama_platos_storage {
     LLAMA_PLATOS_STORAGE_INT8 = 0,
     LLAMA_PLATOS_STORAGE_INT4 = 1,
@@ -59,7 +62,10 @@ struct llama_platos_seq_state {
 struct llama_adapter_platos {
     struct trie_node {
         std::unordered_map<std::string, uint32_t> children;
-        int32_t row_idx = -1;
+        int32_t     row_idx        = -1;
+        bool        from_canonical = false;
+        bool        exact_case     = false;
+        std::string exact_surface;
     };
 
     uint32_t recipient_layer = 0; // 1-indexed (matches platos-key)
@@ -71,14 +77,18 @@ struct llama_adapter_platos {
     llama_platos_locus   locus   = LLAMA_PLATOS_LOCUS_BUNDLE;
     llama_platos_span    span    = LLAMA_PLATOS_SPAN_LAST;
 
-    float default_alpha     = 0.75f;
-    float default_threshold = 0.0f; // NaN means ungated
+    float                       default_alpha          = 0.75f;
+    float                       default_threshold      = 0.0f; // NaN means ungated
+    llama_platos_alpha_schedule default_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+    float                       default_alpha_gamma    = 0.5f;
+    bool                        default_tiered_case    = false;
 
     bool  has_gate  = false;
     float gate_bias = 0.0f;
     std::vector<float> gate_w_last; // [hidden_size]
     std::vector<float> gate_w_subj; // [hidden_size]
 
+    std::string format_version;
     std::string donor_model;
     std::string recipient_model;
 
@@ -116,7 +126,8 @@ struct llama_adapter_platos {
             const llama_ubatch & ubatch,
             float alpha,
             llama_platos_seq_state * seq_state,
-            llama_platos_match_result & out) const;
+            llama_platos_match_result & out,
+            bool tiered_case = false) const;
 };
 
 llama_adapter_platos * llama_adapter_platos_init_impl(

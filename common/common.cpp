@@ -1868,7 +1868,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             pimpl->context.reset();
             return;
         }
-        if (llama_set_adapter_platos(lctx, pimpl->platos.get(), params.platos_alpha, params.platos_threshold) != 0) {
+        llama_platos_params pparams = llama_platos_default_params();
+        pparams.alpha_override          = params.platos_alpha;
+        pparams.threshold_override      = params.platos_threshold;
+        pparams.alpha_schedule_override = params.platos_alpha_schedule;
+        pparams.alpha_gamma_override    = params.platos_alpha_gamma;
+        pparams.tiered_case_override    = params.platos_tiered_case;
+        if (llama_set_adapter_platos_ext(lctx, pimpl->platos.get(), pparams) != 0) {
             COM_ERR("failed to attach platos bank '%s'\n", params.platos_bank_path.c_str());
             pimpl->context.reset();
             pimpl->platos.reset();

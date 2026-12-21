@@ -788,6 +788,24 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    enum llama_platos_alpha_schedule {
+        LLAMA_PLATOS_ALPHA_SCHEDULE_DEFAULT = -1,
+        LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED   = 0,
+        LLAMA_PLATOS_ALPHA_SCHEDULE_POWER   = 1,
+        LLAMA_PLATOS_ALPHA_SCHEDULE_LINEAR  = 2,
+        LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID = 3,
+    };
+
+    struct llama_platos_params {
+        float                            alpha_override;          // NaN = use bank default
+        float                            threshold_override;      // NaN = use bank default, < 0 = force ungated
+        enum llama_platos_alpha_schedule alpha_schedule_override; // DEFAULT = use bank default
+        float                            alpha_gamma_override;    // NaN = use bank default
+        int32_t                          tiered_case_override;    // -1 = bank default, 0 = off, 1 = on
+    };
+
+    LLAMA_API struct llama_platos_params llama_platos_default_params(void);
+
     // Load a platos-key SubjectDeltaBank (.platos.gguf) mapped lazily in host RAM.
     LLAMA_API struct llama_adapter_platos * llama_adapter_platos_init(
             const struct llama_model * model,
@@ -803,6 +821,11 @@ extern "C" {
      const struct llama_adapter_platos * adapter,
                            float   alpha_override,
                            float   threshold_override);
+
+    LLAMA_API int32_t llama_set_adapter_platos_ext(
+            struct llama_context * ctx,
+     const struct llama_adapter_platos * adapter,
+            struct llama_platos_params   params);
 
     //
     // Memory

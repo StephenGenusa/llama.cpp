@@ -257,7 +257,7 @@ void llm_graph_input_platos::set_input(const llama_ubatch * ubatch) {
     const size_t  d        = bank->hidden_size;
 
     if (ubatch) {
-        bank->match_ubatch(model->vocab, *ubatch, alpha, seq_state, scratch);
+        bank->match_ubatch(model->vocab, *ubatch, alpha, seq_state, scratch, tiered_case);
     } else {
         scratch.n_patches = 0;
         scratch.deltas.assign((size_t) (LLAMA_PLATOS_MAX_PATCHES + 1) * d, 0.0f);
@@ -280,7 +280,10 @@ void llm_graph_input_platos::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(t_gate_w_last, bank->gate_w_last.data(), 0, d * sizeof(float));
         ggml_backend_tensor_set(t_gate_w_subj, bank->gate_w_subj.data(), 0, d * sizeof(float));
         ggml_backend_tensor_set(t_gate_bias,   &bank->gate_bias, 0, sizeof(float));
-        ggml_backend_tensor_set(t_gate_thresh, &threshold,       0, sizeof(float));
+        if (t_gate_thresh) {
+            const float eff_thresh = std::isfinite(threshold) ? threshold : 0.5f;
+            ggml_backend_tensor_set(t_gate_thresh, &eff_thresh, 0, sizeof(float));
+        }
     }
 }
 
@@ -288,15 +291,19 @@ bool llm_graph_input_platos::can_reuse(const llm_graph_params & params) {
     if (params.platos != bank || !t_ids || t_ids->ne[0] != params.ubatch.n_tokens) {
         return false;
     }
-    if (params.platos_alpha != alpha) {
+    if (params.platos_alpha != alpha ||
+        params.platos_alpha_schedule != alpha_schedule ||
+        params.platos_alpha_gamma != alpha_gamma ||
+        params.platos_tiered_case != tiered_case ||
+        params.platos_gate_enabled != use_gate) {
         return false;
     }
-    const bool want_gate = bank && bank->has_gate && std::isfinite(params.platos_threshold);
-    if (want_gate != use_gate) {
-        return false;
-    }
-    if (use_gate && params.platos_threshold != threshold) {
-        return false;
+    if (use_gate && t_gate_thresh) {
+        const float eff_a = std::isfinite(params.platos_threshold) ? params.platos_threshold : 0.5f;
+        const float eff_b = std::isfinite(threshold) ? threshold : 0.5f;
+        if (eff_a != eff_b) {
+            return false;
+        }
     }
     return true;
 }
@@ -1853,10 +1860,14 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     backend_cpu      (params.backend_cpu),
     cvec             (params.cvec),
     loras            (params.loras),
-    platos           (params.platos),
-    platos_seq_state (params.platos_seq_state),
-    platos_alpha     (params.platos_alpha),
-    platos_threshold (params.platos_threshold),
+    platos                (params.platos),
+    platos_seq_state      (params.platos_seq_state),
+    platos_alpha          (params.platos_alpha),
+    platos_threshold      (params.platos_threshold),
+    platos_alpha_schedule (params.platos_alpha_schedule),
+    platos_alpha_gamma    (params.platos_alpha_gamma),
+    platos_tiered_case    (params.platos_tiered_case),
+    platos_gate_enabled   (params.platos_gate_enabled),
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
@@ -1913,9 +1924,10 @@ ggml_tensor * llm_graph_context::build_platos(
         return cur;
     }
 
-    const bool use_gate = platos->has_gate && std::isfinite(platos_threshold);
+    const bool use_gate = platos->has_gate && platos_gate_enabled;
     auto inp = std::make_unique<llm_graph_input_platos>(
-            &model, platos, platos_seq_state, platos_alpha, platos_threshold, use_gate);
+            &model, platos, platos_seq_state, platos_alpha, platos_threshold,
+            platos_alpha_schedule, platos_alpha_gamma, platos_tiered_case, use_gate);
 
     inp->t_deltas = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, LLAMA_PLATOS_MAX_PATCHES + 1);
     ggml_set_name(inp->t_deltas, "platos_deltas");
@@ -1931,33 +1943,75 @@ ggml_tensor * llm_graph_context::build_platos(
 
     if (use_gate) {
         // 1-pass InHookUncertaintyGate: p1 = clip(h_last . w_last + h_subj . w_subj + bias, 0, 1)
+        const bool need_thresh = (platos_alpha_schedule == LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED ||
+                                  platos_alpha_schedule == LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID);
         inp->t_gate_subj_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, LLAMA_PLATOS_MAX_PATCHES + 1);
         inp->t_gate_last_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, LLAMA_PLATOS_MAX_PATCHES + 1);
         inp->t_gate_w_last   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, 1);
         inp->t_gate_w_subj   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d, 1);
         inp->t_gate_bias     = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
-        inp->t_gate_thresh   = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
         ggml_set_name(inp->t_gate_subj_pos, "platos_gate_subj_pos");
         ggml_set_name(inp->t_gate_last_pos, "platos_gate_last_pos");
         ggml_set_name(inp->t_gate_w_last,   "platos_gate_w_last");
         ggml_set_name(inp->t_gate_w_subj,   "platos_gate_w_subj");
         ggml_set_name(inp->t_gate_bias,     "platos_gate_bias");
-        ggml_set_name(inp->t_gate_thresh,   "platos_gate_thresh");
         ggml_set_input(inp->t_gate_subj_pos);
         ggml_set_input(inp->t_gate_last_pos);
         ggml_set_input(inp->t_gate_w_last);
         ggml_set_input(inp->t_gate_w_subj);
         ggml_set_input(inp->t_gate_bias);
-        ggml_set_input(inp->t_gate_thresh);
+        if (need_thresh) {
+            inp->t_gate_thresh = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
+            ggml_set_name(inp->t_gate_thresh, "platos_gate_thresh");
+            ggml_set_input(inp->t_gate_thresh);
+        }
 
         ggml_tensor * h_subj = ggml_get_rows(ctx0, cur2d, inp->t_gate_subj_pos);
         ggml_tensor * h_last = ggml_get_rows(ctx0, cur2d, inp->t_gate_last_pos);
         ggml_tensor * s_subj = ggml_mul_mat(ctx0, inp->t_gate_w_subj, h_subj);
         ggml_tensor * s_last = ggml_mul_mat(ctx0, inp->t_gate_w_last, h_last);
         ggml_tensor * p1     = ggml_clamp(ctx0, ggml_add(ctx0, ggml_add(ctx0, s_subj, s_last), inp->t_gate_bias), 0.0f, 1.0f);
-        ggml_tensor * diff   = ggml_sub(ctx0, ggml_repeat(ctx0, inp->t_gate_thresh, p1), p1);
-        ggml_tensor * fire   = ggml_step(ctx0, diff);
-        deltas = ggml_mul(ctx0, deltas, fire);
+
+        ggml_tensor * mult = nullptr;
+        switch (platos_alpha_schedule) {
+            case LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED:
+            case LLAMA_PLATOS_ALPHA_SCHEDULE_DEFAULT: {
+                ggml_tensor * diff = ggml_sub(ctx0, ggml_repeat(ctx0, inp->t_gate_thresh, p1), p1);
+                mult = ggml_step(ctx0, diff);
+                break;
+            }
+            case LLAMA_PLATOS_ALPHA_SCHEDULE_LINEAR: {
+                mult = ggml_clamp(ctx0, ggml_scale_bias(ctx0, p1, -1.0f, 1.0f), 0.0f, 1.0f);
+                break;
+            }
+            case LLAMA_PLATOS_ALPHA_SCHEDULE_POWER: {
+                ggml_tensor * u = ggml_clamp(ctx0, ggml_scale_bias(ctx0, p1, -1.0f, 1.0f), 0.0f, 1.0f);
+                if (std::fabs(platos_alpha_gamma - 0.5f) < 1e-6f) {
+                    mult = ggml_sqrt(ctx0, u);
+                } else if (std::fabs(platos_alpha_gamma - 1.0f) < 1e-6f) {
+                    mult = u;
+                } else if (std::fabs(platos_alpha_gamma) < 1e-6f) {
+                    mult = ggml_scale_bias(ctx0, p1, 0.0f, 1.0f);
+                } else {
+                    ggml_tensor * u_pos = ggml_clamp(ctx0, u, 1e-12f, 1.0f);
+                    ggml_tensor * pow_u = ggml_exp(ctx0, ggml_scale(ctx0, ggml_log(ctx0, u_pos), platos_alpha_gamma));
+                    mult = ggml_mul(ctx0, pow_u, ggml_step(ctx0, u));
+                }
+                break;
+            }
+            case LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID: {
+                ggml_tensor * diff = ggml_sub(ctx0, ggml_repeat(ctx0, inp->t_gate_thresh, p1), p1);
+                ggml_tensor * x    = ggml_clamp(ctx0, ggml_scale(ctx0, diff, 8.0f), -30.0f, 30.0f);
+                mult = ggml_sigmoid(ctx0, x);
+                break;
+            }
+        }
+        // Match platos-key v0.12.1 deadzone (skip injection when eff_a <= 1e-4)
+        if (platos_alpha_schedule != LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED) {
+            ggml_tensor * active = ggml_step(ctx0, ggml_scale_bias(ctx0, mult, std::fabs(platos_alpha), -1e-4f));
+            mult = ggml_mul(ctx0, mult, active);
+        }
+        deltas = ggml_mul(ctx0, deltas, mult);
     }
 
     cur2d = ggml_add_id(ctx0, cur2d, deltas, inp->t_ids);

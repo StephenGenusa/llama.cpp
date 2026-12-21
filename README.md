@@ -104,20 +104,20 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 
 ## Plato's Key Sidecar Banks (`--platos-bank`)
 
-This fork includes native support for donor-absent `SubjectDeltaBank` sidecars from [platos-key-for-humans](https://github.com/StephenGenusa/platos-key-for-humans) (`v0.9.1+`), injecting per-entity activation deltas at `recipient_layer` without modifying model weights:
+This fork includes native support for donor-absent `SubjectDeltaBank` sidecars from [platos-key-for-humans](https://github.com/StephenGenusa/platos-key-for-humans) (`v0.12.1+`), injecting per-entity activation deltas at `recipient_layer` without modifying model weights:
 
-- Storage formats: `int8`, `int4` (group size 64), `fp16`, `fp32`, plus optional subject aliases and a 1-pass `InHookUncertaintyGate` executed inside the ggml compute graph
+- Storage formats: `int8`, `int4` (group size 64 with fp16 underflow guard), `fp16`, `fp32`, plus subject aliases, `tiered_case` matching with common-word denylist / min-length filtering, and a 1-pass `InHookUncertaintyGate` supporting `fixed`, `power`, `linear`, and `sigmoid` alpha schedules inside the ggml compute graph
 - Architectures: all `llama.cpp` architectures via the residual stream (`bundle`), plus Qwen4 4-stream HC (`bundle` and `ffn_out` loci); compatible with standard GGUF, NariQ/Trellis, FITQ, and PrismML/Bonsai quantizations
 - Memory and latency: banks are `mmap`-backed on the host (0 MB extra VRAM) and add negligible serving overhead
 
-Convert a `SubjectDeltaBank` `.npz` (with optional uncertainty gate `.npz`) to `.platos.gguf` and attach it at runtime:
+Convert a `SubjectDeltaBank` `.npz` (with optional uncertainty gate `.npz`, or `--gate auto` to discover canonical `G_R_*_inhook.npz`) to `.platos.gguf` and attach it at runtime:
 
 ```sh
-# Convert a platos-key SubjectDeltaBank (.npz) to .platos.gguf
-python3 convert_platos_bank_to_gguf.py bank.npz -o bank.platos.gguf --gate gate.npz --threshold 0.50
+# Convert a platos-key v0.12.1 SubjectDeltaBank (.npz) to .platos.gguf
+python3 convert_platos_bank_to_gguf.py bank.npz -o bank.platos.gguf --gate auto --alpha-schedule power --alpha-gamma 0.5 --tiered-case
 
 # Run with llama-cli, llama-server, or llama-perplexity
-llama-server -m model.gguf --platos-bank bank.platos.gguf --platos-alpha 0.75 --platos-threshold 0.50
+llama-server -m model.gguf --platos-bank bank.platos.gguf --platos-alpha 0.80 --platos-alpha-schedule power --platos-alpha-gamma 0.5 --platos-tiered-case
 ```
 
 ## Incorporated Decoders and Licensing

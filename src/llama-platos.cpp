@@ -98,11 +98,64 @@ static std::string utf8_safe_tail(const std::string & text, size_t max_bytes) {
     return text.substr(pos);
 }
 
+static std::string norm_ws(const std::string & text) {
+    std::string out;
+    out.reserve(text.size());
+    bool in_ws = false;
+    for (unsigned char ch : text) {
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f') {
+            if (!in_ws && !out.empty()) {
+                out.push_back(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push_back((char) ch);
+            in_ws = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+static bool fallback_needs_exact_case(const std::string & surface) {
+    // Fallback for legacy v1 banks without platos.subject_flags
+    bool has_upper = false;
+    bool has_space = false;
+    size_t n_words = 0;
+    bool in_w = false;
+    for (unsigned char ch : surface) {
+        if (ch >= 'A' && ch <= 'Z') {
+            has_upper = true;
+        }
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+            has_space = true;
+            in_w = false;
+        } else if (!in_w) {
+            in_w = true;
+            ++n_words;
+        }
+    }
+    if (!has_upper) {
+        return false;
+    }
+    if (!has_space && (surface.find('.') != std::string::npos ||
+                       surface.find("::") != std::string::npos ||
+                       surface.find("->") != std::string::npos ||
+                       surface.find('_') != std::string::npos)) {
+        return false;
+    }
+    return n_words < 2;
+}
+
 static void trie_insert(
         std::vector<llama_adapter_platos::trie_node> & trie,
         uint32_t & max_words,
         const std::string & phrase,
-        int32_t row_idx) {
+        int32_t row_idx,
+        bool is_canonical,
+        bool needs_exact) {
     std::vector<word_span> words;
     tokenize_words(phrase, words);
     if (words.empty()) {
@@ -123,8 +176,26 @@ static void trie_insert(
             cur = it->second;
         }
     }
-    if (trie[cur].row_idx < 0) {
-        trie[cur].row_idx = row_idx;
+    auto & node = trie[cur];
+    const std::string exact_surf = needs_exact ? norm_ws(phrase) : std::string();
+    if (node.row_idx < 0) {
+        node.row_idx        = row_idx;
+        node.from_canonical = is_canonical;
+        node.exact_case     = needs_exact;
+        node.exact_surface  = exact_surf;
+    } else {
+        // v0.12.1 collision rule: preserve case-insensitive matching if either variant is case-insensitive,
+        // and prefer canonical over alias when both require exact case
+        if (!node.exact_case || !needs_exact) {
+            node.exact_case = false;
+            node.exact_surface.clear();
+        } else if (is_canonical && !node.from_canonical) {
+            node.exact_surface = exact_surf;
+        }
+        if (is_canonical && !node.from_canonical) {
+            node.row_idx        = row_idx;
+            node.from_canonical = true;
+        }
     }
 }
 
@@ -148,6 +219,17 @@ static float gguf_req_f32(const gguf_context * ctx, const char * key) {
     const int64_t kid = gguf_find_key(ctx, key);
     if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_FLOAT32) {
         throw std::runtime_error(format("platos bank missing or invalid float32 key '%s'", key));
+    }
+    return gguf_get_val_f32(ctx, kid);
+}
+
+static float gguf_opt_f32(const gguf_context * ctx, const char * key, float def) {
+    const int64_t kid = gguf_find_key(ctx, key);
+    if (kid < 0) {
+        return def;
+    }
+    if (gguf_get_kv_type(ctx, kid) != GGUF_TYPE_FLOAT32) {
+        throw std::runtime_error(format("platos bank invalid float32 key '%s'", key));
     }
     return gguf_get_val_f32(ctx, kid);
 }
@@ -301,7 +383,8 @@ void llama_adapter_platos::match_ubatch(
         const llama_ubatch & ubatch,
         float alpha,
         llama_platos_seq_state * seq_state,
-        llama_platos_match_result & out) const {
+        llama_platos_match_result & out,
+        bool tiered_case) const {
     const int32_t n_tokens = (int32_t) ubatch.n_tokens;
     const size_t  d        = hidden_size;
 
@@ -428,8 +511,16 @@ void llama_adapter_platos::match_ubatch(
                 }
                 node = it->second;
                 if (trie[node].row_idx >= 0) {
-                    best_row = trie[node].row_idx;
-                    best_end_wi = wj;
+                    bool ok = true;
+                    if (tiered_case && trie[node].exact_case) {
+                        const size_t bs = words[wi].byte_start;
+                        const size_t be = words[wj].byte_end;
+                        ok = (norm_ws(text.substr(bs, be - bs)) == trie[node].exact_surface);
+                    }
+                    if (ok) {
+                        best_row = trie[node].row_idx;
+                        best_end_wi = wj;
+                    }
                 }
             }
 
@@ -517,15 +608,21 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
             throw std::runtime_error(format("unsupported platos.version=%u (expected 1)", version));
         }
 
-        bank->recipient_layer   = gguf_req_u32(bank->ctx_gguf, "platos.recipient_layer");
-        bank->hidden_size       = gguf_req_u32(bank->ctx_gguf, "platos.hidden_size");
-        bank->default_alpha     = gguf_req_f32(bank->ctx_gguf, "platos.alpha");
-        bank->default_threshold = gguf_req_f32(bank->ctx_gguf, "platos.confidence_threshold");
-        bank->donor_model       = gguf_opt_string(bank->ctx_gguf, "platos.donor_model", "");
-        bank->recipient_model   = gguf_opt_string(bank->ctx_gguf, "platos.recipient_model", "");
+        bank->recipient_layer     = gguf_req_u32(bank->ctx_gguf, "platos.recipient_layer");
+        bank->hidden_size         = gguf_req_u32(bank->ctx_gguf, "platos.hidden_size");
+        bank->default_alpha       = gguf_req_f32(bank->ctx_gguf, "platos.alpha");
+        bank->default_threshold   = gguf_req_f32(bank->ctx_gguf, "platos.confidence_threshold");
+        bank->default_alpha_gamma = gguf_opt_f32(bank->ctx_gguf, "platos.alpha_gamma", 0.5f);
+        bank->default_tiered_case = gguf_opt_bool(bank->ctx_gguf, "platos.tiered_case", false);
+        bank->format_version      = gguf_opt_string(bank->ctx_gguf, "platos.format_version", "0.9.1");
+        bank->donor_model         = gguf_opt_string(bank->ctx_gguf, "platos.donor_model", "");
+        bank->recipient_model     = gguf_opt_string(bank->ctx_gguf, "platos.recipient_model", "");
 
         if (!std::isfinite(bank->default_alpha)) {
             throw std::runtime_error("platos.alpha must be finite");
+        }
+        if (!std::isfinite(bank->default_alpha_gamma) || bank->default_alpha_gamma < 0.0f) {
+            throw std::runtime_error(format("platos.alpha_gamma=%g must be finite and >= 0", bank->default_alpha_gamma));
         }
         if (!std::isnan(bank->default_threshold)) {
             if (!std::isfinite(bank->default_threshold)) {
@@ -534,6 +631,19 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
             if (bank->default_threshold < 0.0f) {
                 bank->default_threshold = std::numeric_limits<float>::quiet_NaN();
             }
+        }
+
+        const std::string sched_str = gguf_opt_string(bank->ctx_gguf, "platos.alpha_schedule", "fixed");
+        if (sched_str == "fixed") {
+            bank->default_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_FIXED;
+        } else if (sched_str == "power") {
+            bank->default_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_POWER;
+        } else if (sched_str == "linear") {
+            bank->default_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_LINEAR;
+        } else if (sched_str == "sigmoid") {
+            bank->default_alpha_schedule = LLAMA_PLATOS_ALPHA_SCHEDULE_SIGMOID;
+        } else {
+            throw std::runtime_error(format("unsupported platos.alpha_schedule='%s'", sched_str.c_str()));
         }
 
         const std::string storage_str = gguf_req_string(bank->ctx_gguf, "platos.storage");
@@ -601,9 +711,13 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
                 LLAMA_LOG_WARN("%s: platos.recipient_layer=%u overlaps or precedes PLE layer %u\n",
                         __func__, bank->recipient_layer, il + 1);
             }
+            if (il < model->layers.size() && model->layers[il].engram_kv != nullptr && bank->recipient_layer <= il + 1) {
+                LLAMA_LOG_WARN("%s: platos.recipient_layer=%u overlaps or precedes Engram layer %u\n",
+                        __func__, bank->recipient_layer, il + 1);
+            }
         }
 
-        // Read subjects array and build iterative word trie
+        // Read subjects array and optional v0.12.1 flags, then build iterative word trie
         const int64_t sid_key = gguf_find_key(bank->ctx_gguf, "platos.subjects");
         if (sid_key < 0 ||
             gguf_get_kv_type(bank->ctx_gguf, sid_key) != GGUF_TYPE_ARRAY ||
@@ -616,12 +730,30 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
         }
         bank->n_subjects = (uint32_t) n_subj_raw;
 
+        const uint8_t * subj_flags_ptr = nullptr;
+        const int64_t sflags_id = gguf_find_key(bank->ctx_gguf, "platos.subject_flags");
+        if (sflags_id >= 0) {
+            if (gguf_get_kv_type(bank->ctx_gguf, sflags_id) != GGUF_TYPE_ARRAY ||
+                gguf_get_arr_type(bank->ctx_gguf, sflags_id) != GGUF_TYPE_UINT8 ||
+                gguf_get_arr_n(bank->ctx_gguf, sflags_id) != n_subj_raw) {
+                throw std::runtime_error("platos.subject_flags must be a uint8 array matching platos.subjects length");
+            }
+            subj_flags_ptr = (const uint8_t *) gguf_get_arr_data(bank->ctx_gguf, sflags_id);
+        }
+
         bank->trie.clear();
         bank->trie.emplace_back(); // root node 0
         for (uint32_t i = 0; i < bank->n_subjects; ++i) {
             const char * s = gguf_get_arr_str(bank->ctx_gguf, sid_key, i);
             if (s != nullptr) {
-                trie_insert(bank->trie, bank->max_phrase_words, s, (int32_t) i);
+                const uint8_t fl = subj_flags_ptr ? subj_flags_ptr[i] : 0u;
+                if (fl & LLAMA_PLATOS_ENTRY_SKIP_MATCH) {
+                    continue;
+                }
+                const bool exact = subj_flags_ptr
+                    ? ((fl & LLAMA_PLATOS_ENTRY_EXACT_CASE) != 0)
+                    : fallback_needs_exact_case(norm_ws(s));
+                trie_insert(bank->trie, bank->max_phrase_words, s, (int32_t) i, true, exact);
             }
         }
 
@@ -644,6 +776,16 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
             if (n_ak != n_at || n_ak > MAX_BANK_SUBJECTS) {
                 throw std::runtime_error(format("platos alias array length mismatch (%zu vs %zu)", n_ak, n_at));
             }
+            const uint8_t * aflags_ptr = nullptr;
+            const int64_t aflags_id = gguf_find_key(bank->ctx_gguf, "platos.alias_flags");
+            if (aflags_id >= 0) {
+                if (gguf_get_kv_type(bank->ctx_gguf, aflags_id) != GGUF_TYPE_ARRAY ||
+                    gguf_get_arr_type(bank->ctx_gguf, aflags_id) != GGUF_TYPE_UINT8 ||
+                    gguf_get_arr_n(bank->ctx_gguf, aflags_id) != n_ak) {
+                    throw std::runtime_error("platos.alias_flags must be a uint8 array matching platos.alias_keys length");
+                }
+                aflags_ptr = (const uint8_t *) gguf_get_arr_data(bank->ctx_gguf, aflags_id);
+            }
             const uint8_t * tgts_bytes = (const uint8_t *) gguf_get_arr_data(bank->ctx_gguf, atgt_id);
             for (size_t i = 0; i < n_ak; ++i) {
                 uint32_t tgt = 0;
@@ -653,7 +795,14 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
                 }
                 const char * al = gguf_get_arr_str(bank->ctx_gguf, akey_id, i);
                 if (al != nullptr) {
-                    trie_insert(bank->trie, bank->max_phrase_words, al, (int32_t) tgt);
+                    const uint8_t fl = aflags_ptr ? aflags_ptr[i] : 0u;
+                    if (fl & LLAMA_PLATOS_ENTRY_SKIP_MATCH) {
+                        continue;
+                    }
+                    const bool exact = aflags_ptr
+                        ? ((fl & LLAMA_PLATOS_ENTRY_EXACT_CASE) != 0)
+                        : fallback_needs_exact_case(norm_ws(al));
+                    trie_insert(bank->trie, bank->max_phrase_words, al, (int32_t) tgt, false, exact);
                 }
             }
             n_aliases = n_ak;
@@ -733,9 +882,10 @@ llama_adapter_platos * llama_adapter_platos_init_impl(
             }
         }
 
-        LLAMA_LOG_INFO("%s: loaded '%s' (subjects=%u, aliases=%zu, layer=L%u, d=%u, storage=%s, locus=%s, span=%s, alpha=%.3f, gate=%s, mmap=%.2f MiB)\n",
-                __func__, path_bank, bank->n_subjects, n_aliases, bank->recipient_layer, bank->hidden_size,
+        LLAMA_LOG_INFO("%s: loaded '%s' (v%s, subjects=%u, aliases=%zu, layer=L%u, d=%u, storage=%s, locus=%s, span=%s, alpha=%.3f, sched=%s(gamma=%.2f), tiered_case=%s, gate=%s, mmap=%.2f MiB)\n",
+                __func__, path_bank, bank->format_version.c_str(), bank->n_subjects, n_aliases, bank->recipient_layer, bank->hidden_size,
                 storage_str.c_str(), locus_str.c_str(), span_str.c_str(), bank->default_alpha,
+                sched_str.c_str(), bank->default_alpha_gamma, bank->default_tiered_case ? "on" : "off",
                 bank->has_gate ? "on" : "off", (double) bank->mmap->size() / (1024.0 * 1024.0));
 
         return bank.release();
