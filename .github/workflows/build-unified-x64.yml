@@ -1,0 +1,457 @@
+name: Build Unified Binaries (Linux & Windows x64)
+
+on:
+  push:
+    branches:
+      - unified
+    tags:
+      - 'v*'
+      - 'b*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish a GitHub Release with the built archives'
+        required: false
+        type: boolean
+        default: false
+      tag_name:
+        description: 'Optional release tag name (defaults to unified-b<count>-<sha>)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: build-unified-x64-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/unified' }}
+
+env:
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      ui_version: ${{ steps.meta.outputs.ui_version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve build metadata
+        id: meta
+        shell: bash
+        run: |
+          count="$(git rev-list --count HEAD)"
+          short_sha="$(git rev-parse --short HEAD)"
+          ui_ver="b${count}"
+          should_release="false"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            should_release="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ -n "${{ inputs.tag_name }}" ]]; then
+              tag="${{ inputs.tag_name }}"
+            else
+              tag="unified-${ui_ver}-${short_sha}"
+            fi
+            if [[ "${{ inputs.create_release }}" == "true" ]]; then
+              should_release="true"
+            fi
+          else
+            tag="unified-${ui_ver}-${short_sha}"
+          fi
+
+          echo "tag_name=${tag}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${should_release}" >> "$GITHUB_OUTPUT"
+          echo "ui_version=${ui_ver}" >> "$GITHUB_OUTPUT"
+
+  ui-build:
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install UI dependencies
+        run: npm ci
+        working-directory: ui/apps/chat
+
+      - name: Build embedded Web UI
+        env:
+          LLAMA_BUILD_NUMBER: ${{ needs.prepare.outputs.ui_version }}
+        run: npm run build
+        working-directory: ui/apps/chat
+
+      - name: Upload built UI
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-ui
+          path: ui/apps/chat/dist/
+          retention-days: 1
+
+  linux-cpu-x64:
+    needs: [prepare, ui-build]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: ui/apps/chat/dist
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build libssl-dev
+
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: unified-ubuntu-24.04-cpu-x64
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j "$(nproc)"
+
+      - name: Pack archive
+        run: |
+          TAG="${{ needs.prepare.outputs.tag_name }}"
+          cp LICENSE ./build/bin/
+          tar -czvf "llama-${TAG}-bin-ubuntu-x64.tar.gz" \
+            --transform "s,^\.,llama-${TAG}," \
+            -C ./build/bin .
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cpu-x64
+          path: llama-${{ needs.prepare.outputs.tag_name }}-bin-ubuntu-x64.tar.gz
+
+  linux-cuda-x64:
+    name: linux-cuda-x64 (${{ matrix.label }})
+    needs: [prepare, ui-build]
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: '12.8.2'
+            label: '12.8'
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - cuda: '13.5.0'
+            label: '13.5'
+            defines: ''
+
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: ui/apps/chat/dist
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl ninja-build libssl-dev
+
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: unified-ubuntu-24.04-cuda-${{ matrix.label }}-x64
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            ${{ env.CMAKE_ARGS }} ${{ matrix.defines }}
+          cmake --build build --config Release -j "$(nproc)"
+
+      - name: Pack archive
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag_name }}"
+          cp LICENSE ./build/bin/
+          tar -czvf "llama-${TAG}-bin-ubuntu-cuda-${{ matrix.label }}-x64.tar.gz" \
+            --transform "s,^\.,llama-${TAG}," \
+            -C ./build/bin .
+
+      - name: Pack CUDA runtime
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag_name }}"
+          major="${{ matrix.label }}"
+          major="${major%%.*}"
+          mkdir -p ./cudart
+          cp -L "/usr/local/cuda/lib64/libcudart.so.${major}" ./cudart/
+          cp -L "/usr/local/cuda/lib64/libcublas.so.${major}" ./cudart/
+          cp -L "/usr/local/cuda/lib64/libcublasLt.so.${major}" ./cudart/
+          tar -czvf "cudart-llama-${TAG}-bin-ubuntu-cuda-${{ matrix.label }}-x64.tar.gz" \
+            --transform "s,^\.,cudart-llama-${TAG}-bin-ubuntu-cuda-${{ matrix.label }}-x64," \
+            -C ./cudart .
+
+      - name: Upload archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cuda-${{ matrix.label }}-x64
+          path: |
+            llama-${{ needs.prepare.outputs.tag_name }}-bin-ubuntu-cuda-${{ matrix.label }}-x64.tar.gz
+            cudart-llama-${{ needs.prepare.outputs.tag_name }}-bin-ubuntu-cuda-${{ matrix.label }}-x64.tar.gz
+
+  windows-cpu-x64:
+    needs: [prepare, ui-build]
+    runs-on: windows-2025
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui
+          path: ui/apps/chat/dist
+
+      - name: Install Ninja and LLVM
+        run: |
+          choco install ninja -y
+          choco install llvm --version=22.1.8 -y
+          echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: unified-windows-2025-cpu-x64
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
+          if not defined VS_DIR exit /b 1
+          call "%VS_DIR%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b %errorlevel%
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
+            -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_CPU_ALL_VARIANTS=ON ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
+            ${{ env.CMAKE_ARGS }}
+          if errorlevel 1 exit /b %errorlevel%
+          cmake --build build --config Release
+
+      - name: Pack archive
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag_name }}"
+          Copy-Item LICENSE .\build\bin\Release\
+          7z a -snl "llama-${tag}-bin-win-cpu-x64.zip" .\build\bin\Release\*
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-cpu-x64
+          path: llama-${{ needs.prepare.outputs.tag_name }}-bin-win-cpu-x64.zip
+
+  windows-cuda-x64:
+    name: windows-cuda-x64 (${{ matrix.cuda }})
+    needs: [prepare]
+    runs-on: windows-2022
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: '12.4'
+            defines: '-DGGML_CUDA_CCCL_VERSION=v3.4.3'
+          - cuda: '13.5'
+            defines: ''
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install CUDA Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: ${{ matrix.cuda }}
+          cuda_arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: unified-windows-2022-cuda-${{ matrix.cuda }}-x64
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Build ggml-cuda.dll
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
+          if not defined VS_DIR exit /b 1
+          call "%VS_DIR%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b %errorlevel%
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=OFF ^
+            -DGGML_CUDA=ON ^
+            -DLLAMA_OPENSSL=OFF ^
+            -DLLAMA_BUILD_COMMON=OFF ^
+            -DLLAMA_BUILD_TOOLS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_SERVER=OFF ^
+            -DLLAMA_BUILD_APP=OFF ^
+            ${{ matrix.defines }}
+          if errorlevel 1 exit /b %errorlevel%
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target ggml-cuda
+
+      - name: Pack ggml-cuda backend and CUDA runtime
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag_name }}"
+          7z a -snl "ggml-cuda-win-${{ matrix.cuda }}-x64.zip" .\build\bin\Release\ggml-cuda.dll
+          $dst = '.\build\bin\cudart'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          foreach ($sub in @('bin', 'lib', 'bin\x64')) {
+            $src = Join-Path $env:CUDA_PATH $sub
+            if (Test-Path $src) {
+              robocopy $src $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll | Out-Null
+              if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+            }
+          }
+          7z a "cudart-llama-${tag}-bin-win-cuda-${{ matrix.cuda }}-x64.zip" "$dst\*"
+
+      - name: Upload archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-cuda-${{ matrix.cuda }}-x64
+          path: |
+            ggml-cuda-win-${{ matrix.cuda }}-x64.zip
+            cudart-llama-${{ needs.prepare.outputs.tag_name }}-bin-win-cuda-${{ matrix.cuda }}-x64.zip
+
+  package-and-release:
+    needs: [prepare, linux-cpu-x64, linux-cuda-x64, windows-cpu-x64, windows-cuda-x64]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ./artifacts
+          merge-multiple: true
+
+      - name: Merge Windows CPU toolset into Windows CUDA archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag_name }}"
+          mkdir -p dist
+
+          cp artifacts/llama-*-bin-ubuntu-*.tar.gz dist/
+          cp artifacts/cudart-llama-*.tar.gz dist/
+          cp artifacts/cudart-llama-*.zip dist/
+          cp "artifacts/llama-${TAG}-bin-win-cpu-x64.zip" dist/
+
+          cpu_dir="$(mktemp -d)"
+          unzip -q "artifacts/llama-${TAG}-bin-win-cpu-x64.zip" -d "$cpu_dir"
+
+          for cuda_zip in artifacts/ggml-cuda-win-*-x64.zip; do
+            cuda_ver="$(basename "$cuda_zip" | sed -E 's/^ggml-cuda-win-(.+)-x64\.zip$/\1/')"
+            out_zip="$(realpath dist)/llama-${TAG}-bin-win-cuda-${cuda_ver}-x64.zip"
+            work_dir="$(mktemp -d)"
+            cp -a "$cpu_dir/." "$work_dir/"
+            unzip -q -o "$cuda_zip" -d "$work_dir"
+            (cd "$work_dir" && zip -q -r "$out_zip" .)
+            rm -rf "$work_dir"
+          done
+          rm -rf "$cpu_dir"
+
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload bundled release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: unified-release-x64-${{ needs.prepare.outputs.tag_name }}
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: ${{ needs.prepare.outputs.should_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "llama.cpp unified (${TAG})" \
+              --notes "Linux x64 and Windows x64 CPU + CUDA release binaries (including PrismML, NariQ libtrellis, FITQ libfitq, and Plato's Key v0.12.1)." \
+              --target "${{ github.sha }}"
+          fi
