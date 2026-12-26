@@ -120,6 +120,21 @@ python3 convert_platos_bank_to_gguf.py bank.npz -o bank.platos.gguf --gate auto 
 llama-server -m model.gguf --platos-bank bank.platos.gguf --platos-alpha 0.80 --platos-alpha-schedule power --platos-alpha-gamma 0.5 --platos-tiered-case
 ```
 
+## FITQ 1.0 & 2.0 Quantized Models (`FTQ_*`)
+
+This fork includes native CPU and CUDA (`libfitq`) inference support for both **FITQ 1.0** (`.fitq` containers, `t2`-`t6`, `plain8`, `int8row`, `packedrow`, MoE `FTQ_EXPS`) and **FITQ 2.0** (sharded `safetensors` + `fitq_manifest.json`, LUT-free `fq0p5`-`fq6` from `0.50` to `6.00 bpw`, unconditional FP32 linear `s_row`, and normative block-128 dynamic INT8 activations `A8`):
+
+- Coexistence: legacy v1 GGUF types (`GGML_TYPE_FTQ_T2..FTQ_EXPS`, `50..60`) and v2 GGUF types (`GGML_TYPE_FTQ_FQ0P5..FTQ_FQ6`, `61..75`) coexist in the same binary
+- End-to-end lossless repacking via `convert_fitq_to_gguf.py` (supports both v1 `.fitq` files and v2 sharded `safetensors` folders with `fitq_manifest.json` signature and metadata validation)
+
+```sh
+# Repack a FITQ 2.0 folder (fitq_manifest.json + model*.safetensors) or legacy .fitq file to GGUF
+python3 convert_fitq_to_gguf.py /path/to/fitq2_checkpoint -o model-fitq2.gguf
+
+# Run with llama-cli, llama-server, or llama-perplexity (CPU or CUDA)
+llama-cli -m model-fitq2.gguf -ngl 99
+```
+
 ## Incorporated Decoders and Licensing
 
 This unified fork builds on `llama.cpp` and incorporates low-bit quantization decoders, CUDA kernels, and sidecar activation-patching support from the following projects. All original licenses and notices are preserved in the repository:
@@ -128,6 +143,6 @@ This unified fork builds on `llama.cpp` and incorporates low-bit quantization de
 - [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) - PrismML / Ternary Bonsai CPU and CUDA decoders (`PTQ1_0`, `PQ2_0`, `PQ1_0`, `PQ2_0M` KV cache) and Hadamard-folded weight support - MIT License ([LICENSE](LICENSE))
 - [nari-labs/nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp) - NariQ trellis decoders (`TRL1`-`TRL6`, `GGML_OP_TRELLIS`, `GGML_OP_TRELLIS_GET_ROWS`), `native_trellis` GGUF converter (`conversion/trellis.py`), and vendored CUDA `libtrellis` - MIT License (`llama.cpp` integration, [LICENSE](LICENSE)) and Apache License 2.0 (`libtrellis`, [ggml/src/ggml-cuda/libtrellis/LICENSE](ggml/src/ggml-cuda/libtrellis/LICENSE))
 - [turbo-tan/tqllm](https://github.com/turbo-tan/tqllm) - FITQ CUDA dense INT8 MMA/cuBLASLt and mixed-bit MoE expert kernels (`ggml/src/ggml-cuda/libfitq/`) - Apache License 2.0, Copyright 2026 David Y. Tan (turbo-tan) ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE))
-- [Morrowmake/fitq](https://github.com/Morrowmake/fitq) - FITQ format specification, reference ring/tile decoder (`ggml/src/ggml-fitq.cpp`), `.fitq` container reader (`convert_fitq_to_gguf.py`), and `FORMAT.md` section 6.8 conformance test vectors (`tests/test-fitq.cpp`) - Code under Apache License 2.0, Copyright 2026 Morrowmake ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE)); `FORMAT.md` specification and section 6.8 test vectors under CC BY 4.0 ([licenses/LICENSE-fitq-CC-BY-4.0.txt](licenses/LICENSE-fitq-CC-BY-4.0.txt))
+- [Morrowmake/fitq](https://github.com/Morrowmake/fitq) - FITQ 1.0 & 2.0 format specifications, reference ring/tile decoders (`ggml/src/ggml-fitq.cpp`), `.fitq` and v2 sharded `safetensors` + `fitq_manifest.json` container reader (`convert_fitq_to_gguf.py`), and `FORMAT.md` v1/v2 conformance test vectors (`tests/test-fitq.cpp`) - Code under Apache License 2.0, Copyright 2026 Morrowmake ([ggml/src/ggml-cuda/libfitq/LICENSE](ggml/src/ggml-cuda/libfitq/LICENSE), [ggml/src/ggml-cuda/libfitq/NOTICE](ggml/src/ggml-cuda/libfitq/NOTICE)); `FORMAT.md` specifications and conformance test vectors under CC BY 4.0 ([licenses/LICENSE-fitq-CC-BY-4.0.txt](licenses/LICENSE-fitq-CC-BY-4.0.txt))
 - [StephenGenusa/platos-key-for-humans](https://github.com/StephenGenusa/platos-key-for-humans) - Plato's Key `SubjectDeltaBank` sidecar format, GGUF converter (`convert_platos_bank_to_gguf.py`), and 1-pass `InHookUncertaintyGate` integration (`src/llama-platos.h`, `src/llama-platos.cpp`) - MIT License ([LICENSE](LICENSE))
 - Upstream bundled third-party components in [licenses/](licenses/) (`nlohmann/json` MIT, `shaderc` Apache 2.0, `cpp-httplib` MIT, `wuffs` Apache 2.0/MIT, `miniaudio` Public Domain, `subprocess.h` Public Domain)
