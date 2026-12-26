@@ -14,6 +14,15 @@ static inline float fitq_cpu_half(const uint8_t * p) {
     return GGML_COMPUTE_FP16_TO_FP32((ggml_fp16_t) fitq_cpu_le16(p));
 }
 
+static inline float fitq_cpu_row_scale(const struct ggml_fitq_mat & hdr, const uint8_t * scales, size_t r) {
+    if (hdr.flags & GGML_FITQ_FLAG_SROW_F32) {
+        float f = 0.0f;
+        std::memcpy(&f, scales + 4u * r, sizeof(f));
+        return f;
+    }
+    return fitq_cpu_half(scales + 2u * r);
+}
+
 static inline void fitq_cpu_rotate_in(const float * x, size_t K, size_t rot_in, const uint8_t * in_signs,
                                       double * tmp, float * x_rot) {
     if (rot_in <= 1u) {
@@ -61,7 +70,7 @@ static void fitq_cpu_matvec_rows(const struct ggml_fitq_mat & hdr, const uint8_t
 
     if (hdr.code == GGML_FITQ_CODE_PLAIN8) {
         for (int64_t r = r0; r < r1; ++r) {
-            const float sc = fitq_cpu_half(scales + 2u * (size_t) r);
+            const float sc = fitq_cpu_row_scale(hdr, scales, (size_t) r);
             const uint8_t * w_row = streams + (size_t) r * (size_t) K;
             for (int64_t t = 0; t < T; ++t) {
                 const float * xr = x_rot + (size_t) t * (size_t) K;
@@ -84,7 +93,7 @@ static void fitq_cpu_matvec_rows(const struct ggml_fitq_mat & hdr, const uint8_t
     for (int64_t rt = r0 / 16; rt < r1 / 16; ++rt) {
         float sc[16];
         for (int i = 0; i < 16; ++i) {
-            sc[i] = fitq_cpu_half(scales + 2u * (size_t) (rt * 16 + i));
+            sc[i] = fitq_cpu_row_scale(hdr, scales, (size_t) (rt * 16 + i));
         }
         for (int64_t t = 0; t < T; ++t) {
             for (int i = 0; i < 16; ++i) {

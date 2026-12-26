@@ -15,7 +15,11 @@ This directory contains CUDA kernels and format definitions ported from:
 Modifications in this directory:
 - Added minimal standalone shim headers (common.cuh, device_caps.hpp, gguf.hpp,
   quant_kernels.cuh, weight_format.hpp) to decouple from tqLLM engine types and
-  align GGML_FITQ_* type constants with ggml.h (50..60).
+  align GGML_FITQ_* type constants with ggml.h (50..60 for v1, 61..75 for 2.0).
+- Added FITQ 2.0 support: all 15 fq0p5..fq6 decoders (V=16/8/4, f_bits=0..4,
+  LUT-free integer formulas), FP32 linear s_row (kFitqFlagSrowF32), and
+  normative block-128 dynamic INT8 activations (kFitqFlagA8Blk) across dense
+  MMA, plain8 GEMV, and MoE expert kernels.
 - Added two-pass register activation path for cols > 5120 with rot_in <= 128 in
   fitq_act.cuh / fitq_act.cu.
 - Added expert_single_f32 wrapper in fitq_experts.cu for GGML_OP_FITQ_ID.

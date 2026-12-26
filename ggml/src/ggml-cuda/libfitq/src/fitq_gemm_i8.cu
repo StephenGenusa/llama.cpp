@@ -70,8 +70,8 @@ LtCache & lt_cache() {
 } // namespace
 
 void dequant_s8(const Mat & m, int8_t * dst, cudaStream_t s) {
-    const uint32_t code = m.type - GGML_FITQ_T2;
-    if (code == 7u) {
+    const int code = fitq_ggml_type_to_code(m.type);
+    if (code == 7) {
         const size_t total = size_t(m.rows) * size_t(m.cols);
         if ((total & 15u) == 0 && (reinterpret_cast<uintptr_t>(m.p) & 15u) == 0 &&
             (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
@@ -87,13 +87,28 @@ void dequant_s8(const Mat & m, int8_t * dst, cudaStream_t s) {
     }
     const dim3 grid((unsigned(m.rows >> 4) + 3u) / 4u, (unsigned(m.cols >> 4) + 1u) / 2u);
     switch (code) {
-        case 0: fitq_dequant_s8_k<0><<<grid, 256, 0, s>>>(m, dst); break;
-        case 1: fitq_dequant_s8_k<1><<<grid, 256, 0, s>>>(m, dst); break;
-        case 2: fitq_dequant_s8_k<2><<<grid, 256, 0, s>>>(m, dst); break;
-        case 3: fitq_dequant_s8_k<3><<<grid, 256, 0, s>>>(m, dst); break;
-        case 4: fitq_dequant_s8_k<4><<<grid, 256, 0, s>>>(m, dst); break;
-        case 5: fitq_dequant_s8_k<5><<<grid, 256, 0, s>>>(m, dst); break;
-        case 6: fitq_dequant_s8_k<6><<<grid, 256, 0, s>>>(m, dst); break;
+        case  0: fitq_dequant_s8_k<0><<<grid, 256, 0, s>>>(m, dst); break;
+        case  1: fitq_dequant_s8_k<1><<<grid, 256, 0, s>>>(m, dst); break;
+        case  2: fitq_dequant_s8_k<2><<<grid, 256, 0, s>>>(m, dst); break;
+        case  3: fitq_dequant_s8_k<3><<<grid, 256, 0, s>>>(m, dst); break;
+        case  4: fitq_dequant_s8_k<4><<<grid, 256, 0, s>>>(m, dst); break;
+        case  5: fitq_dequant_s8_k<5><<<grid, 256, 0, s>>>(m, dst); break;
+        case  6: fitq_dequant_s8_k<6><<<grid, 256, 0, s>>>(m, dst); break;
+        case  8: fitq_dequant_s8_k<8><<<grid, 256, 0, s>>>(m, dst); break;
+        case  9: fitq_dequant_s8_k<9><<<grid, 256, 0, s>>>(m, dst); break;
+        case 10: fitq_dequant_s8_k<10><<<grid, 256, 0, s>>>(m, dst); break;
+        case 11: fitq_dequant_s8_k<11><<<grid, 256, 0, s>>>(m, dst); break;
+        case 12: fitq_dequant_s8_k<12><<<grid, 256, 0, s>>>(m, dst); break;
+        case 13: fitq_dequant_s8_k<13><<<grid, 256, 0, s>>>(m, dst); break;
+        case 14: fitq_dequant_s8_k<14><<<grid, 256, 0, s>>>(m, dst); break;
+        case 15: fitq_dequant_s8_k<15><<<grid, 256, 0, s>>>(m, dst); break;
+        case 16: fitq_dequant_s8_k<16><<<grid, 256, 0, s>>>(m, dst); break;
+        case 17: fitq_dequant_s8_k<17><<<grid, 256, 0, s>>>(m, dst); break;
+        case 18: fitq_dequant_s8_k<18><<<grid, 256, 0, s>>>(m, dst); break;
+        case 19: fitq_dequant_s8_k<19><<<grid, 256, 0, s>>>(m, dst); break;
+        case 20: fitq_dequant_s8_k<20><<<grid, 256, 0, s>>>(m, dst); break;
+        case 21: fitq_dequant_s8_k<21><<<grid, 256, 0, s>>>(m, dst); break;
+        case 22: fitq_dequant_s8_k<22><<<grid, 256, 0, s>>>(m, dst); break;
         default: throw std::runtime_error("FITQ: invalid code for int8 dequant");
     }
     check_cuda(cudaGetLastError());

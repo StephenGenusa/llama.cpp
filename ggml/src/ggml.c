@@ -1010,6 +1010,21 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_FTQ_INT8ROW]   = { .type_name = "ftq_int8row",   .blck_size = 1,  .type_size = 1,  .is_quantized = true },
     [GGML_TYPE_FTQ_PACKEDROW] = { .type_name = "ftq_packedrow", .blck_size = 1,  .type_size = 1,  .is_quantized = true },
     [GGML_TYPE_FTQ_EXPS]      = { .type_name = "ftq_exps",      .blck_size = 1,  .type_size = 1,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ0P5]     = { .type_name = "ftq_fq0p5",     .blck_size = 16, .type_size = 1,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ0P75]    = { .type_name = "ftq_fq0p75",    .blck_size = 32, .type_size = 3,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ1]       = { .type_name = "ftq_fq1",       .blck_size = 16, .type_size = 2,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ1P25]    = { .type_name = "ftq_fq1p25",    .blck_size = 32, .type_size = 5,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ1P5]     = { .type_name = "ftq_fq1p5",     .blck_size = 16, .type_size = 3,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ1P75]    = { .type_name = "ftq_fq1p75",    .blck_size = 32, .type_size = 7,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ2]       = { .type_name = "ftq_fq2",       .blck_size = 16, .type_size = 4,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ2P5]     = { .type_name = "ftq_fq2p5",     .blck_size = 16, .type_size = 5,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ3]       = { .type_name = "ftq_fq3",       .blck_size = 16, .type_size = 6,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ3P5]     = { .type_name = "ftq_fq3p5",     .blck_size = 16, .type_size = 7,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ4]       = { .type_name = "ftq_fq4",       .blck_size = 16, .type_size = 8,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ4P5]     = { .type_name = "ftq_fq4p5",     .blck_size = 16, .type_size = 9,  .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ5]       = { .type_name = "ftq_fq5",       .blck_size = 16, .type_size = 10, .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ5P5]     = { .type_name = "ftq_fq5p5",     .blck_size = 16, .type_size = 11, .is_quantized = true },
+    [GGML_TYPE_FTQ_FQ6]       = { .type_name = "ftq_fq6",       .blck_size = 16, .type_size = 12, .is_quantized = true },
 };
 
 const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type) {
@@ -4375,11 +4390,23 @@ struct ggml_tensor * ggml_trellis_get_rows_band(
 static_assert(sizeof(struct ggml_fitq_mat) == 64, "ggml_fitq_mat size must be 64");
 
 bool ggml_is_fitq_type(enum ggml_type type) {
-    return type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_EXPS;
+    return (type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_EXPS) ||
+           (type >= GGML_TYPE_FTQ_FQ0P5 && type <= GGML_TYPE_FTQ_FQ6);
 }
 
 bool ggml_is_fitq_mat_type(enum ggml_type type) {
-    return type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_PLAIN8;
+    return (type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_PLAIN8) ||
+           (type >= GGML_TYPE_FTQ_FQ0P5 && type <= GGML_TYPE_FTQ_FQ6);
+}
+
+int ggml_fitq_type_to_code(enum ggml_type type) {
+    if (type >= GGML_TYPE_FTQ_T2 && type <= GGML_TYPE_FTQ_PLAIN8) {
+        return (int) type - (int) GGML_TYPE_FTQ_T2;
+    }
+    if (type >= GGML_TYPE_FTQ_FQ0P5 && type <= GGML_TYPE_FTQ_FQ6) {
+        return GGML_FITQ_CODE_V2_FIRST + ((int) type - (int) GGML_TYPE_FTQ_FQ0P5);
+    }
+    return -1;
 }
 
 struct ggml_tensor * ggml_fitq_mul_mat(

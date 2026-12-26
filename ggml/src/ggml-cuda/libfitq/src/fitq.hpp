@@ -62,6 +62,21 @@ TQLLM_FITQ_MMA(t4);
 TQLLM_FITQ_MMA(t5);
 TQLLM_FITQ_MMA(t6);
 TQLLM_FITQ_MMA(p8);
+TQLLM_FITQ_MMA(fq0p5);
+TQLLM_FITQ_MMA(fq0p75);
+TQLLM_FITQ_MMA(fq1);
+TQLLM_FITQ_MMA(fq1p25);
+TQLLM_FITQ_MMA(fq1p5);
+TQLLM_FITQ_MMA(fq1p75);
+TQLLM_FITQ_MMA(fq2);
+TQLLM_FITQ_MMA(fq2p5);
+TQLLM_FITQ_MMA(fq3);
+TQLLM_FITQ_MMA(fq3p5);
+TQLLM_FITQ_MMA(fq4);
+TQLLM_FITQ_MMA(fq4p5);
+TQLLM_FITQ_MMA(fq5);
+TQLLM_FITQ_MMA(fq5p5);
+TQLLM_FITQ_MMA(fq6);
 #undef TQLLM_FITQ_MMA
 
 constexpr size_t kLtWsBytes = size_t(4) << 20;
@@ -79,7 +94,8 @@ void matmul_original(const Mat &, const void * input, void * output, bool half_i
 inline A8Act make_act_view(void * base, int cols, int cap) {
     auto * q = static_cast<int8_t *>(base);
     auto * peak = q + size_t(cap) * act_stride(cols);
-    return {q, reinterpret_cast<float *>(peak), reinterpret_cast<int *>(peak + size_t(cap) * sizeof(float))};
+    return {q, reinterpret_cast<float *>(peak),
+            reinterpret_cast<int *>(peak + size_t(cap) * sum_stride(cols) * sizeof(float))};
 }
 
 size_t expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired);

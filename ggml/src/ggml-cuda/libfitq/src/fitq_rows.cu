@@ -29,8 +29,7 @@ __global__ void fitq_get_rows_int8_k(const uint8_t * __restrict__ w, const void 
 }
 
 __device__ __forceinline__ size_t dev_ring_bytes(int code, int values) {
-    const auto p = fitq_code_params(code);
-    return (size_t(values / 4 * int(p.step_bits) + 31) / 32u) * 4u;
+    return size_t(fitq_ring_words(code, values)) * 4u;
 }
 
 template<int Code>
@@ -89,23 +88,37 @@ void launch_get_rows_f32(int ggml_type, const void * w_data, const void * meta_d
             const int blocks_x = std::min(64, (K + threads - 1) / threads);
             fitq_get_rows_int8_k<<<dim3(blocks_x, nr), threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, out_chunk);
         } else if (ggml_type == int(GGML_FITQ_PACKEDROW)) {
-            const auto p = fitq_code_params(code);
             const int tail = K % 256;
-            const size_t full_bytes = size_t(64 * int(p.step_bits) + 31) / 32u * 4u;
-            const size_t tail_bytes = tail ? (size_t((tail / 4) * int(p.step_bits) + 31) / 32u * 4u) : 0u;
+            const size_t full_bytes = size_t(fitq_ring_words(code, 256)) * 4u;
+            const size_t tail_bytes = tail ? size_t(fitq_ring_words(code, tail)) * 4u : 0u;
             const size_t row_stride = size_t(K / 256) * full_bytes + tail_bytes;
             const int n_steps = K / 4;
             const int threads = 256;
             const int blocks_x = std::min(64, (n_steps + threads - 1) / threads);
             const dim3 grid(blocks_x, nr);
             switch (code) {
-                case 0: fitq_get_rows_packed_k<0><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
-                case 1: fitq_get_rows_packed_k<1><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
-                case 2: fitq_get_rows_packed_k<2><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
-                case 3: fitq_get_rows_packed_k<3><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
-                case 4: fitq_get_rows_packed_k<4><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
-                case 5: fitq_get_rows_packed_k<5><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
-                case 6: fitq_get_rows_packed_k<6><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  0: fitq_get_rows_packed_k<0><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  1: fitq_get_rows_packed_k<1><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  2: fitq_get_rows_packed_k<2><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  3: fitq_get_rows_packed_k<3><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  4: fitq_get_rows_packed_k<4><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  5: fitq_get_rows_packed_k<5><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  6: fitq_get_rows_packed_k<6><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  8: fitq_get_rows_packed_k<8><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case  9: fitq_get_rows_packed_k<9><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 10: fitq_get_rows_packed_k<10><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 11: fitq_get_rows_packed_k<11><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 12: fitq_get_rows_packed_k<12><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 13: fitq_get_rows_packed_k<13><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 14: fitq_get_rows_packed_k<14><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 15: fitq_get_rows_packed_k<15><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 16: fitq_get_rows_packed_k<16><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 17: fitq_get_rows_packed_k<17><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 18: fitq_get_rows_packed_k<18><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 19: fitq_get_rows_packed_k<19><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 20: fitq_get_rows_packed_k<20><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 21: fitq_get_rows_packed_k<21><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
+                case 22: fitq_get_rows_packed_k<22><<<grid, threads, 0, s>>>(w, meta_data, ids_chunk, K, N, nr, row_stride, out_chunk); break;
                 default: throw std::runtime_error("FITQ: invalid packedrow code");
             }
         } else {

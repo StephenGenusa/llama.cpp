@@ -25,6 +25,70 @@ __global__ void __launch_bounds__(128) fitq_p8_gemv_k(Mat m, A8Act act, int toke
     const size_t x_stride = size_t(act_stride(m.cols));
     const auto * w_row = reinterpret_cast<const uint4 *>(static_cast<const char *>(m.p) + size_t(row) * m.cols);
     const bool x_vec16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0;
+    const auto & h = *static_cast<const FitqSlot *>(m.meta);
+    const bool a8_blk = (h.flags & kFitqFlagA8Blk) != 0;
+
+    if (a8_blk) {
+        const int ng = sum_stride(m.cols);
+        float facc[MaxTok] = {};
+        const int n_iters = (n16 + 31) >> 5;
+        for (int it = 0; it < n_iters; ++it) {
+            const int i = (it << 5) + lane;
+            const bool ok = i < n16;
+            const uint4 wv = ok ? __ldg(w_row + i) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t w0 = ok ? (wv.x ^ 0x80808080u) : 0u;
+            const uint32_t w1 = ok ? (wv.y ^ 0x80808080u) : 0u;
+            const uint32_t w2 = ok ? (wv.z ^ 0x80808080u) : 0u;
+            const uint32_t w3 = ok ? (wv.w ^ 0x80808080u) : 0u;
+            const int g = i >> 3;
+            #pragma unroll
+            for (int t = 0; t < MaxTok; ++t) {
+                if (MaxTok == 1 || t < tokens) {
+                    int d = 0;
+                    if (ok) {
+                        const uint4 xv = load_x16(act.q, size_t(t) * x_stride + size_t(i) * 16u, x_vec16);
+                        d = __dp4a(int(w0), int(xv.x), d);
+                        d = __dp4a(int(w1), int(xv.y), d);
+                        d = __dp4a(int(w2), int(xv.z), d);
+                        d = __dp4a(int(w3), int(xv.w), d);
+                    }
+                    // Sum across the 8 lanes belonging to the same 128-col block g
+                    d += __shfl_xor_sync(0xffffffffu, d, 1);
+                    d += __shfl_xor_sync(0xffffffffu, d, 2);
+                    d += __shfl_xor_sync(0xffffffffu, d, 4);
+                    if ((lane & 7) == 0 && g < ng) {
+                        const float step = __fdiv_rn(__ldg(act.amax + size_t(t) * ng + g), 127.f);
+                        facc[t] = __fadd_rn(facc[t], __fmul_rn(float(d), step));
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < MaxTok; ++t) {
+            if (MaxTok == 1 || t < tokens) {
+                facc[t] = __fadd_rn(facc[t], __shfl_xor_sync(0xffffffffu, facc[t], 8));
+                facc[t] = __fadd_rn(facc[t], __shfl_xor_sync(0xffffffffu, facc[t], 16));
+            }
+        }
+        if (lane == 0) {
+            if constexpr (FusedEpilogue) {
+                const float scale = load_row_scale(h, m.aux, row);
+                #pragma unroll
+                for (int t = 0; t < MaxTok; ++t) {
+                    if (MaxTok == 1 || t < tokens) {
+                        store_out(out, size_t(t) * m.rows + row, __fmul_rn(facc[t], scale), mode);
+                    }
+                }
+            } else {
+                auto * dst = reinterpret_cast<float *>(accum);
+                #pragma unroll
+                for (int t = 0; t < MaxTok; ++t) {
+                    if (MaxTok == 1 || t < tokens) dst[size_t(t) * m.rows + row] = facc[t];
+                }
+            }
+        }
+        return;
+    }
 
     int acc[MaxTok] = {};
     for (int i = lane; i < n16; i += 32) {
@@ -56,7 +120,8 @@ __global__ void __launch_bounds__(128) fitq_p8_gemv_k(Mat m, A8Act act, int toke
 
     if (lane == 0) {
         if constexpr (FusedEpilogue) {
-            const float scale = __half2float(__ldg(static_cast<const __half *>(m.aux) + row));
+            const auto & h = *static_cast<const FitqSlot *>(m.meta);
+            const float scale = load_row_scale(h, m.aux, row);
             #pragma unroll
             for (int t = 0; t < MaxTok; ++t) {
                 if (MaxTok == 1 || t < tokens) {

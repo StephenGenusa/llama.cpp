@@ -17,14 +17,8 @@ void require_fitq_mma() {
         throw std::runtime_error("FITQ experts require sm_80 or newer; use the TQ_XS GGUF");
 }
 
-__device__ __forceinline__ void load_scales4(const __half * scale, int r0, float (&sc)[4]) {
-    // FitqSlot header is 64-byte aligned and sign_bytes is a multiple of 4, so scale + r0 is 4-byte aligned.
-    const __half2 h0 = *reinterpret_cast<const __half2 *>(scale + r0);
-    const __half2 h1 = *reinterpret_cast<const __half2 *>(scale + r0 + 2);
-    sc[0] = __low2float(h0);
-    sc[1] = __high2float(h0);
-    sc[2] = __low2float(h1);
-    sc[3] = __high2float(h1);
+__device__ __forceinline__ void load_scales4(const FitqSlot & h, const void * aux, int r0, float (&sc)[4]) {
+    load_row_scales4(h, aux, r0, sc);
 }
 
 __device__ __forceinline__ void store_vec4(void * values, size_t dst, const float (&v)[4], bool bf16) {
@@ -72,7 +66,7 @@ __device__ __forceinline__ int warp_act_sum(const int * sum_base, int x_idx, int
 __device__ __forceinline__ void check_slot(const FitqSlot & h, int rows, int cols, uint32_t slot_bytes) {
     if (threadIdx.x == 0 &&
         (slot_bytes == 0u || (slot_bytes & 63u) != 0u ||
-         h.magic != 0x51544946u || h.code > 7u || h.rot_in_log2 == 0u || h.rot_in_log2 > kFitqMaxRotInLog2 ||
+         h.magic != 0x51544946u || h.code >= kFitqCodeCount || h.rot_in_log2 == 0u || h.rot_in_log2 > kFitqMaxRotInLog2 ||
          h.rot_out_log2 > 7u || h.rows != uint32_t(rows) || h.cols != uint32_t(cols) ||
          h.slot_bytes != slot_bytes)) {
         __trap();
@@ -150,8 +144,10 @@ __global__ void fitq_expert_act_k(Mat gate, Mat up, int rows, const T * input, A
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const int row = per_assignment ? assignment : assignment / routes.topk;
+    const bool a8_blk = (h.flags & kFitqFlagA8Blk) != 0;
+    const int a8_bs = a8_blk ? int(h.reserved[0] ? h.reserved[0] : 128u) : 0;
     activate_row(input + size_t(row) * gate.cols, gate.cols, in_signs(h), 1 << h.rot_in_log2,
-                 rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, idx, x, maxima);
+                 rotation_gain(h.rot_in_log2), blockIdx.z ? up_act : gate_act, idx, x, maxima, a8_blk, a8_bs);
 }
 
 // Unified 16x32 K-tile weight loader for all 8 FITQ codes (plain8 + trellis t2..t6).
@@ -164,7 +160,7 @@ struct KTileLoader {
     uint32_t nt, kt_total, row_tile_idx;
     size_t k_tile_stride;
     bool aligned_k;
-    WarpTileDecoder<Code < 7 ? Code : 0> dec;
+    WarpTileDecoder<Code == 7 ? 0 : Code> dec;
 
     __device__ __forceinline__ KTileLoader(const Mat & m, int row0, uint32_t lane)
         : w_base(static_cast<const uint32_t *>(m.p)),
@@ -175,7 +171,7 @@ struct KTileLoader {
           nt(uint32_t(m.rows) >> 4),
           kt_total(uint32_t(m.cols) >> 4),
           row_tile_idx(uint32_t(row0) >> 4),
-          k_tile_stride(size_t(nt) * uint32_t(fitq_tile_words(Code < 7 ? Code : 0))),
+          k_tile_stride(size_t(nt) * uint32_t(fitq_tile_words(Code == 7 ? 0 : Code))),
           aligned_k((m.cols & 31) == 0),
           dec(lane) {}
 
@@ -189,7 +185,7 @@ struct KTileLoader {
             a2 = hi ? (__ldg(w_base + size_t(r0) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
             a3 = hi ? (__ldg(w_base + size_t(r1) * w_stride + c4 + 4) ^ 0x80808080u) : 0u;
         } else {
-            constexpr uint32_t tw = uint32_t(fitq_tile_words(Code < 7 ? Code : 0));
+            constexpr uint32_t tw = uint32_t(fitq_tile_words(Code == 7 ? 0 : Code));
             const uint32_t kt0 = uint32_t(k) << 1;
             const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile_idx) * tw;
             dec.decode_tile(tile0, lane, a0, a1);
@@ -222,6 +218,44 @@ __device__ __forceinline__ void decode_dot_warp(const Mat & m, const uint32_t * 
     }
 }
 
+template<int Code>
+__device__ __forceinline__ void decode_dot_warp_blk(
+    const Mat & m, const uint32_t * __restrict__ x_row,
+    const float * __restrict__ amax_row, const int * __restrict__ sum_row,
+    int row0, int b0, int b1, int steps, int c256, uint32_t kp, uint32_t lane,
+    float & facc_lo, float & facc_hi) {
+    const uint32_t t = lane & 3u;
+    const KTileLoader<Code> loader(m, row0, lane);
+    #pragma unroll 1
+    for (int b = b0 + int(kp); b < b1; b += 4) {
+        int acc_lo = 0, acc_hi = 0;
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int k = (b << 2) + sub;
+            if (k >= steps) break;
+            uint32_t a0, a1, a2, a3;
+            loader.load(k, lane, a0, a1, a2, a3);
+            const size_t c4 = size_t(k << 3) + t;
+            const uint32_t x0 = __ldg(x_row + c4);
+            const uint32_t x1 = __ldg(x_row + c4 + 4);
+            acc_lo = __dp4a(int(a0), int(x0), acc_lo);
+            acc_lo = __dp4a(int(a2), int(x1), acc_lo);
+            acc_hi = __dp4a(int(a1), int(x0), acc_hi);
+            acc_hi = __dp4a(int(a3), int(x1), acc_hi);
+        }
+        acc_lo += __shfl_xor_sync(0xffffffffu, acc_lo, 1);
+        acc_lo += __shfl_xor_sync(0xffffffffu, acc_lo, 2);
+        acc_hi += __shfl_xor_sync(0xffffffffu, acc_hi, 1);
+        acc_hi += __shfl_xor_sync(0xffffffffu, acc_hi, 2);
+        if (t == 0u) {
+            const float step = __fdiv_rn(__ldg(amax_row + b), 127.f);
+            const int sa = (Code == 7) ? 0 : __ldg(sum_row + b);
+            facc_lo = __fadd_rn(facc_lo, block_scaled_centered(acc_lo, sa, c256, step, Code == 7));
+            facc_hi = __fadd_rn(facc_hi, block_scaled_centered(acc_hi, sa, c256, step, Code == 7));
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
     Mat gate, Mat up, int rows, A8ExpertRoutes routes, A8Act gate_act, A8Act up_act,
     int * __restrict__ dots_buf, int splits, bool shared, int y0) {
@@ -235,7 +269,7 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
     const auto & h = slot_header(bank, slot);
     check_slot(h, rows, bank.cols, bank.layout);
     const auto m = slot_matrix(h, rows, bank.cols);
-    const int8_t * act_q = proj ? up_act.q : gate_act.q;
+    const A8Act act = proj ? up_act : gate_act;
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
@@ -246,21 +280,89 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
     const int safe_row0 = min(row0, m.rows - 16);
     const int words = act_stride(m.cols) >> 2;
     const int steps = words >> 3;
+    const int x_idx = shared ? (assign / routes.topk) : assign;
+    const uint32_t * x_row = reinterpret_cast<const uint32_t *>(act.q) + size_t(x_idx) * words;
+
+    __shared__ int red[2][4][16];
+
+    if (h.flags & kFitqFlagA8Blk) {
+        const int ng = sum_stride(m.cols);
+        const int b0 = ng * split / splits;
+        const int b1 = ng * (split + 1) / splits;
+        const int c256 = __float2int_rn(__fmul_rn(__fsub_rn(h.centre, 128.f), 256.f));
+        const float * amax_row = act.amax + size_t(x_idx) * ng;
+        const int * sum_row = act.sum + size_t(x_idx) * ng;
+        float facc_lo = 0.f, facc_hi = 0.f;
+        switch (h.code) {
+            case  0: decode_dot_warp_blk<0>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  1: decode_dot_warp_blk<1>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  2: decode_dot_warp_blk<2>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  3: decode_dot_warp_blk<3>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  4: decode_dot_warp_blk<4>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  5: decode_dot_warp_blk<5>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  6: decode_dot_warp_blk<6>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  7: decode_dot_warp_blk<7>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  8: decode_dot_warp_blk<8>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case  9: decode_dot_warp_blk<9>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 10: decode_dot_warp_blk<10>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 11: decode_dot_warp_blk<11>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 12: decode_dot_warp_blk<12>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 13: decode_dot_warp_blk<13>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 14: decode_dot_warp_blk<14>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 15: decode_dot_warp_blk<15>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 16: decode_dot_warp_blk<16>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 17: decode_dot_warp_blk<17>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 18: decode_dot_warp_blk<18>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 19: decode_dot_warp_blk<19>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 20: decode_dot_warp_blk<20>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 21: decode_dot_warp_blk<21>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            case 22: decode_dot_warp_blk<22>(m, x_row, amax_row, sum_row, safe_row0, b0, b1, steps, c256, kp, lane, facc_lo, facc_hi); break;
+            default: asm("trap;"); return;
+        }
+        auto * fred = reinterpret_cast<float (*)[4][16]>(red);
+        if (t == 0u) {
+            fred[rt][kp][g] = facc_lo;
+            fred[rt][kp][g + 8u] = facc_hi;
+        }
+        __syncthreads();
+        if (kp == 0u && row0 < m.rows && lane < 16u) {
+            const float sum = __fadd_rn(__fadd_rn(fred[rt][0][lane], fred[rt][1][lane]),
+                                        __fadd_rn(fred[rt][2][lane], fred[rt][3][lane]));
+            const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
+            const size_t stride_proj = size_t(splits) * total_a * m.rows;
+            const size_t stride_split = total_a * m.rows;
+            reinterpret_cast<float *>(dots_buf)[size_t(proj) * stride_proj + size_t(split) * stride_split + size_t(assign) * m.rows + row0 + int(lane)] = sum;
+        }
+        return;
+    }
+
     const int k0 = steps * split / splits;
     const int k1 = steps * (split + 1) / splits;
-    const int x_idx = shared ? (assign / routes.topk) : assign;
-    const uint32_t * x_row = reinterpret_cast<const uint32_t *>(act_q) + size_t(x_idx) * words;
-
     int acc_lo = 0, acc_hi = 0;
     switch (h.code) {
-        case 0: decode_dot_warp<0>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 1: decode_dot_warp<1>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 2: decode_dot_warp<2>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 3: decode_dot_warp<3>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 4: decode_dot_warp<4>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 5: decode_dot_warp<5>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 6: decode_dot_warp<6>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
-        case 7: decode_dot_warp<7>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  0: decode_dot_warp<0>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  1: decode_dot_warp<1>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  2: decode_dot_warp<2>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  3: decode_dot_warp<3>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  4: decode_dot_warp<4>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  5: decode_dot_warp<5>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  6: decode_dot_warp<6>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  7: decode_dot_warp<7>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  8: decode_dot_warp<8>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case  9: decode_dot_warp<9>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 10: decode_dot_warp<10>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 11: decode_dot_warp<11>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 12: decode_dot_warp<12>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 13: decode_dot_warp<13>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 14: decode_dot_warp<14>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 15: decode_dot_warp<15>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 16: decode_dot_warp<16>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 17: decode_dot_warp<17>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 18: decode_dot_warp<18>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 19: decode_dot_warp<19>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 20: decode_dot_warp<20>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 21: decode_dot_warp<21>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
+        case 22: decode_dot_warp<22>(m, x_row, safe_row0, k0, k1, kp, lane, acc_lo, acc_hi); break;
         default: asm("trap;"); return;
     }
 
@@ -271,7 +373,6 @@ __global__ void __launch_bounds__(256) fitq_expert_dot_decode_k(
     acc_hi += __shfl_xor_sync(0xffffffffu, acc_hi, 2);
 
     // Reduce across the 4 K-warps via tiny shared memory (512 bytes)
-    __shared__ int red[2][4][16];
     if (t == 0u) {
         red[rt][kp][g] = acc_lo;
         red[rt][kp][g + 8u] = acc_hi;
@@ -316,14 +417,29 @@ __device__ __forceinline__ bool dispatch_dedup_mma(
     const int * __restrict__ e, int cols, bool shared,
     int row0, int k0, int k1, uint32_t kp, uint32_t lane, int (&sums)[4]) {
     switch (code) {
-        case 0: dedup_mma_warp<0, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 1: dedup_mma_warp<1, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 2: dedup_mma_warp<2, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 3: dedup_mma_warp<3, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 4: dedup_mma_warp<4, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 5: dedup_mma_warp<5, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 6: dedup_mma_warp<6, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
-        case 7: dedup_mma_warp<7, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  0: dedup_mma_warp<0, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  1: dedup_mma_warp<1, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  2: dedup_mma_warp<2, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  3: dedup_mma_warp<3, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  4: dedup_mma_warp<4, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  5: dedup_mma_warp<5, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  6: dedup_mma_warp<6, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  7: dedup_mma_warp<7, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  8: dedup_mma_warp<8, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case  9: dedup_mma_warp<9, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 10: dedup_mma_warp<10, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 11: dedup_mma_warp<11, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 12: dedup_mma_warp<12, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 13: dedup_mma_warp<13, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 14: dedup_mma_warp<14, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 15: dedup_mma_warp<15, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 16: dedup_mma_warp<16, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 17: dedup_mma_warp<17, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 18: dedup_mma_warp<18, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 19: dedup_mma_warp<19, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 20: dedup_mma_warp<20, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 21: dedup_mma_warp<21, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
+        case 22: dedup_mma_warp<22, KStep>(m, x_base, words, e, cols, shared, row0, k0, k1, kp, lane, sums); return true;
         default: asm("trap;"); return false;
     }
 }
@@ -438,7 +554,7 @@ __global__ void __launch_bounds__(256) fitq_expert_down_dedup_fused_k(
     const int r0 = block_row0 + (int(lane) << 2);
     const int4 a4 = *reinterpret_cast<const int4 *>(&smem[warp][lane << 2]);
     float sc[4];
-    load_scales4(static_cast<const __half *>(m.aux), r0, sc);
+    load_scales4(h, m.aux, r0, sc);
     float v[4];
     v[0] = __fmul_rn(scaled_dot(h, a4.x, total, step, sc[0]), gain);
     v[1] = __fmul_rn(scaled_dot(h, a4.y, total, step, sc[1]), gain);
@@ -485,8 +601,6 @@ __global__ void __launch_bounds__(1024) fitq_expert_epilogue_swiglu_act_k(
     const float step_u = shared ? step_g : __fdiv_rn(__ldg(up_act.amax + x_idx), 127.f);
     const int block_g = 1 << hg.rot_out_log2, block_u = 1 << hu.rot_out_log2;
     const float gain_g = rotation_gain(hg.rot_out_log2), gain_u = rotation_gain(hu.rot_out_log2);
-    const auto * sc_g = static_cast<const __half *>(mg.aux);
-    const auto * sc_u = static_cast<const __half *>(mu.aux);
     const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
     const size_t stride_proj = size_t(splits) * total_a * ff;
     const size_t stride_split = total_a * ff;
@@ -504,8 +618,8 @@ __global__ void __launch_bounds__(1024) fitq_expert_epilogue_swiglu_act_k(
     }
 
     float fsg[4], fsu[4];
-    load_scales4(sc_g, r0, fsg);
-    load_scales4(sc_u, r0, fsu);
+    load_scales4(hg, mg.aux, r0, fsg);
+    load_scales4(hu, mu.aux, r0, fsu);
 
     float vg[4], vu[4];
     #pragma unroll
@@ -607,12 +721,12 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
 
     const int lane = threadIdx.x & 31;
     const int x_idx = shared ? (assign / routes.topk) : assign;
-    const int total = h.code != 7 ? warp_act_sum(act_sum, x_idx, m.cols, uint32_t(lane)) : 0;
+    const bool a8_blk = (h.flags & kFitqFlagA8Blk) != 0;
+    const int total = (!a8_blk && h.code != 7) ? warp_act_sum(act_sum, x_idx, m.cols, uint32_t(lane)) : 0;
 
-    const float step = __fdiv_rn(__ldg(act_amax + x_idx), 127.f);
+    const float step = a8_blk ? 0.f : __fdiv_rn(__ldg(act_amax + x_idx), 127.f);
     const int block = 1 << h.rot_out_log2;
     const float gain = rotation_gain(h.rot_out_log2);
-    const auto * scale = static_cast<const __half *>(m.aux);
     const size_t total_a = size_t(routes.tokens) * size_t(routes.topk);
     const size_t stride_proj = size_t(splits) * total_a * m.rows;
     const size_t stride_split = total_a * m.rows;
@@ -621,19 +735,31 @@ __global__ void __launch_bounds__(32) fitq_expert_epilogue_decode_k(
 
     float v[4] = {0.f, 0.f, 0.f, 0.f};
     if (r0 + 3 < m.rows) {
-        int acc[4] = {0, 0, 0, 0};
-        for (int z = 0; z < splits; ++z) {
-            const int4 a4 = *reinterpret_cast<const int4 *>(dots_buf + base_dots + size_t(z) * stride_split + r0);
-            acc[0] += a4.x; acc[1] += a4.y; acc[2] += a4.z; acc[3] += a4.w;
-        }
-        if (out_dots) {
-            *reinterpret_cast<int4 *>(out_dots + size_t(assign) * m.rows + r0) =
-                make_int4(acc[0], acc[1], acc[2], acc[3]);
-        }
         float sc[4];
-        load_scales4(scale, r0, sc);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(scaled_dot(h, acc[i], total, step, sc[i]), gain);
+        load_scales4(h, m.aux, r0, sc);
+        if (a8_blk) {
+            const auto * fdots = reinterpret_cast<const float *>(dots_buf);
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int z = 0; z < splits; ++z) {
+                const float4 a4 = *reinterpret_cast<const float4 *>(fdots + base_dots + size_t(z) * stride_split + r0);
+                acc[0] = __fadd_rn(acc[0], a4.x); acc[1] = __fadd_rn(acc[1], a4.y);
+                acc[2] = __fadd_rn(acc[2], a4.z); acc[3] = __fadd_rn(acc[3], a4.w);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(scaled_dot_f(h, acc[i], sc[i]), gain);
+        } else {
+            int acc[4] = {0, 0, 0, 0};
+            for (int z = 0; z < splits; ++z) {
+                const int4 a4 = *reinterpret_cast<const int4 *>(dots_buf + base_dots + size_t(z) * stride_split + r0);
+                acc[0] += a4.x; acc[1] += a4.y; acc[2] += a4.z; acc[3] += a4.w;
+            }
+            if (out_dots) {
+                *reinterpret_cast<int4 *>(out_dots + size_t(assign) * m.rows + r0) =
+                    make_int4(acc[0], acc[1], acc[2], acc[3]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(scaled_dot(h, acc[i], total, step, sc[i]), gain);
+        }
     }
 
     if (block > 1) fwht_warp_le128(v[0], v[1], v[2], v[3], lane, block);
@@ -731,24 +857,38 @@ __global__ void __launch_bounds__(256) fitq_expert_prefill_k(
     const int safe_rb = min(rb, m.rows - 16);
     int sums[expert_tile / 8][4] = {};
     switch (h.code) {
-        case 0: grouped_mma_warp<0>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 1: grouped_mma_warp<1>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 2: grouped_mma_warp<2>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 3: grouped_mma_warp<3>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 4: grouped_mma_warp<4>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 5: grouped_mma_warp<5>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 6: grouped_mma_warp<6>(m, act, inputs, count, safe_rb, lane, sums); break;
-        case 7: grouped_mma_warp<7>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  0: grouped_mma_warp<0>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  1: grouped_mma_warp<1>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  2: grouped_mma_warp<2>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  3: grouped_mma_warp<3>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  4: grouped_mma_warp<4>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  5: grouped_mma_warp<5>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  6: grouped_mma_warp<6>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  7: grouped_mma_warp<7>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  8: grouped_mma_warp<8>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case  9: grouped_mma_warp<9>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 10: grouped_mma_warp<10>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 11: grouped_mma_warp<11>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 12: grouped_mma_warp<12>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 13: grouped_mma_warp<13>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 14: grouped_mma_warp<14>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 15: grouped_mma_warp<15>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 16: grouped_mma_warp<16>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 17: grouped_mma_warp<17>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 18: grouped_mma_warp<18>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 19: grouped_mma_warp<19>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 20: grouped_mma_warp<20>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 21: grouped_mma_warp<21>(m, act, inputs, count, safe_rb, lane, sums); break;
+        case 22: grouped_mma_warp<22>(m, act, inputs, count, safe_rb, lane, sums); break;
         default: asm("trap;"); return;
     }
 
     const int block = 1 << h.rot_out_log2;
     const float gain = rotation_gain(h.rot_out_log2);
-    const auto * scale = static_cast<const __half *>(m.aux);
     const uint8_t * signs = out_signs(h);
     const int r0 = row0 + (int(lane) << 2);
     float sc[4] = {0.f, 0.f, 0.f, 0.f};
-    if (r0 + 3 < m.rows) load_scales4(scale, r0, sc);
+    if (r0 + 3 < m.rows) load_scales4(h, m.aux, r0, sc);
 
     // Epilogue in halves of 32 columns, reusing dots_sm (16 KB) with register-shuffle FWHT-128.
     #pragma unroll

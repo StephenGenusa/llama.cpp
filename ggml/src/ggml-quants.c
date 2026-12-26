@@ -6079,6 +6079,21 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_FTQ_INT8ROW:
         case GGML_TYPE_FTQ_PACKEDROW:
         case GGML_TYPE_FTQ_EXPS:
+        case GGML_TYPE_FTQ_FQ0P5:
+        case GGML_TYPE_FTQ_FQ0P75:
+        case GGML_TYPE_FTQ_FQ1:
+        case GGML_TYPE_FTQ_FQ1P25:
+        case GGML_TYPE_FTQ_FQ1P5:
+        case GGML_TYPE_FTQ_FQ1P75:
+        case GGML_TYPE_FTQ_FQ2:
+        case GGML_TYPE_FTQ_FQ2P5:
+        case GGML_TYPE_FTQ_FQ3:
+        case GGML_TYPE_FTQ_FQ3P5:
+        case GGML_TYPE_FTQ_FQ4:
+        case GGML_TYPE_FTQ_FQ4P5:
+        case GGML_TYPE_FTQ_FQ5:
+        case GGML_TYPE_FTQ_FQ5P5:
+        case GGML_TYPE_FTQ_FQ6:
             // nothing to validate (trellis/FITQ: validated by op header)
             break;
         default:

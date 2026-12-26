@@ -8,7 +8,9 @@ __global__ void fitq_act_k(Mat m, const float * in, int block, float gain, A8Act
     __shared__ float maxima[8];
     const int token = blockIdx.x;
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
-    activate_row(in + size_t(token) * m.cols, m.cols, in_signs(h), block, gain, act, token, x, maxima);
+    const bool a8_blk = (h.flags & kFitqFlagA8Blk) != 0;
+    const int a8_bs = a8_blk ? int(h.reserved[0] ? h.reserved[0] : 128u) : 0;
+    activate_row(in + size_t(token) * m.cols, m.cols, in_signs(h), block, gain, act, token, x, maxima, a8_blk, a8_bs);
 }
 
 } // namespace

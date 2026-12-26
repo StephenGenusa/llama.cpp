@@ -7,12 +7,13 @@ namespace tqllm::fitq {
 __device__ inline float activation_float(float value) { return value; }
 __device__ inline float activation_float(__half value) { return __half2float(value); }
 
+template<bool PureF32 = false>
 __device__ __forceinline__ float prep_in_elem(float raw, const uint8_t * signs, int block, float gain, int c) {
-    const float v = __bfloat162float(__float2bfloat16_rn(raw));
+    const float v = PureF32 ? raw : __bfloat162float(__float2bfloat16_rn(raw));
     return block == 1 ? v : signed_value(__fmul_rn(v, gain), signs, c);
 }
 
-template<class T>
+template<class T, bool PureF32 = false>
 __device__ __forceinline__ float4 load_prep_fwht4(const T * in, int c0, bool in_vec, const uint8_t * signs,
                                                   int block, float gain, int lane, int reg_block) {
     float r0, r1, r2, r3;
@@ -31,10 +32,10 @@ __device__ __forceinline__ float4 load_prep_fwht4(const T * in, int c0, bool in_
         r0 = activation_float(in[c0 + 0]); r1 = activation_float(in[c0 + 1]);
         r2 = activation_float(in[c0 + 2]); r3 = activation_float(in[c0 + 3]);
     }
-    float v0 = prep_in_elem(r0, signs, block, gain, c0 + 0);
-    float v1 = prep_in_elem(r1, signs, block, gain, c0 + 1);
-    float v2 = prep_in_elem(r2, signs, block, gain, c0 + 2);
-    float v3 = prep_in_elem(r3, signs, block, gain, c0 + 3);
+    float v0 = prep_in_elem<PureF32>(r0, signs, block, gain, c0 + 0);
+    float v1 = prep_in_elem<PureF32>(r1, signs, block, gain, c0 + 1);
+    float v2 = prep_in_elem<PureF32>(r2, signs, block, gain, c0 + 2);
+    float v3 = prep_in_elem<PureF32>(r3, signs, block, gain, c0 + 3);
     if (reg_block > 1) fwht_warp_le128(v0, v1, v2, v3, lane, reg_block);
     return make_float4(v0, v1, v2, v3);
 }
@@ -59,10 +60,113 @@ __device__ __forceinline__ void quant_store_sum4(float4 f, float inv, uint32_t *
 // When cols is a multiple of 128, stages 1..min(block,128) run purely in warp registers
 // with zero shared-memory traffic and zero barriers; remaining stages (for block > 128)
 // use bitwise shared-memory butterflies. Quantized int8 outputs are written as packed u32.
+// When a8_blk is true (FITQ 2.0 block-128 dynamic A8), inputs stay pure FP32 and each
+// 128-element group computes its own amax/scale (single-pass zero-smem when block <= 128).
 template<class T>
 __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int block, float gain,
-                             A8Act act, int token, float * x, float * maxima) {
+                             A8Act act, int token, float * x, float * maxima,
+                             bool a8_blk = false, int a8_block_size = 128) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int8_t * q = act.q + size_t(token) * act_stride(cols);
+    int * sums = act.sum + size_t(token) * sum_stride(cols);
+
+    if (a8_blk) {
+        const int ng = sum_stride(cols);
+        float * amax_row = act.amax + size_t(token) * ng;
+        const int cfg = a8_block_size > 0 ? a8_block_size : 128;
+        const int pow2_k = cols & -cols;
+        const int b_a8 = cfg < pow2_k ? cfg : pow2_k;
+        const bool in_vec = (reinterpret_cast<uintptr_t>(in) & (sizeof(T) == 4 ? 15u : 7u)) == 0;
+
+        if ((cols & 127) == 0 && b_a8 == 128) {
+            auto * q32 = reinterpret_cast<uint32_t *>(q);
+            if (block <= 128) {
+                // Single-pass warp-register FWHT + per-128-block amax + quantize (zero smem, zero barriers)
+                for (int g = warp; g < ng; g += 8) {
+                    const int c0 = (g << 7) + (lane << 2);
+                    const float4 v = load_prep_fwht4<T, true>(in, c0, in_vec, signs, block, gain, lane, block);
+                    float peak = fmaxf(1e-8f, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                    #pragma unroll
+                    for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+                    if (lane == 0) amax_row[g] = peak;
+                    const float inv = __fdiv_rn(127.f, peak);
+                    quant_store_sum4(v, inv, q32, c0, sums, g, true, lane);
+                }
+                return;
+            }
+            // block > 128: FWHT through shared memory, then per-128-block warp-reduce & quantize
+            for (int g = warp; g < ng; g += 8) {
+                const int c0 = (g << 7) + (lane << 2);
+                const float4 v = load_prep_fwht4<T, true>(in, c0, in_vec, signs, block, gain, lane, 128);
+                *reinterpret_cast<float4 *>(x + c0) = v;
+            }
+            __syncthreads();
+            fwht_from(x, cols, block, 128);
+            for (int g = warp; g < ng; g += 8) {
+                const int c0 = (g << 7) + (lane << 2);
+                const float4 v = *reinterpret_cast<const float4 *>(x + c0);
+                float peak = fmaxf(1e-8f, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                #pragma unroll
+                for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+                if (lane == 0) amax_row[g] = peak;
+                const float inv = __fdiv_rn(127.f, peak);
+                quant_store_sum4(v, inv, q32, c0, sums, g, true, lane);
+            }
+            return;
+        }
+
+        // General pure-FP32 path (cols < 128, non-128-multiple cols, or b_a8 > 128)
+        for (int c = threadIdx.x; c < cols; c += blockDim.x)
+            x[c] = prep_in_elem<true>(activation_float(in[c]), signs, block, gain, c);
+        __syncthreads();
+        fwht(x, cols, block);
+
+        if (b_a8 > 128 && (cols & 127) == 0) {
+            const int g_per_blk = b_a8 >> 7;
+            const int n_blks = ng / g_per_blk;
+            for (int b = warp; b < n_blks; b += 8) {
+                float peak = 1e-8f;
+                for (int i = lane; i < b_a8; i += 32) {
+                    peak = fmaxf(peak, fabsf(x[b * b_a8 + i]));
+                }
+                #pragma unroll
+                for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+                const float inv = __fdiv_rn(127.f, peak);
+                auto * q32 = reinterpret_cast<uint32_t *>(q);
+                for (int sub = 0; sub < g_per_blk; ++sub) {
+                    const int g = b * g_per_blk + sub;
+                    if (lane == 0) amax_row[g] = peak;
+                    const int c0 = (g << 7) + (lane << 2);
+                    quant_store_sum4(*reinterpret_cast<const float4 *>(x + c0), inv, q32, c0, sums, g, true, lane);
+                }
+            }
+            return;
+        }
+
+        for (int group = warp; group < ng; group += 8) {
+            float peak = 1e-8f;
+            for (int i = 0; i < 4; ++i) {
+                const int c = 128 * group + 32 * i + lane;
+                if (c < cols) peak = fmaxf(peak, fabsf(x[c]));
+            }
+            #pragma unroll
+            for (int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, step));
+            if (lane == 0) amax_row[group] = peak;
+            const float inv = __fdiv_rn(127.f, peak);
+            int sum = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int c = 128 * group + 32 * i + lane;
+                const int value = c < cols ? __float2int_rn(fminf(127.f, fmaxf(-127.f, __fmul_rn(x[c], inv)))) : 0;
+                if (c < act_stride(cols)) q[c] = int8_t(value);
+                sum += value;
+            }
+            #pragma unroll
+            for (int step = 16; step > 0; step >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, step);
+            if (lane == 0) sums[group] = sum;
+        }
+        return;
+    }
+
     float peak = 1e-8f;
     const bool reg_fast = act_in_registers(cols, block);
     const bool reg_twopass = !reg_fast && block <= 128 && (cols & 127) == 0 && cols > 5120;
@@ -126,8 +230,6 @@ __device__ void activate_row(const T * in, int cols, const uint8_t * signs, int 
     if (threadIdx.x == 0) act.amax[token] = peak;
     const float inv = __fdiv_rn(127.f, peak);
 
-    int8_t * q = act.q + size_t(token) * act_stride(cols);
-    int * sums = act.sum + size_t(token) * sum_stride(cols);
     if (reg_fast) {
         const int ng = cols >> 7;
         const int n_iters = (ng + 7) >> 3;

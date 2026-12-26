@@ -21,7 +21,33 @@ __device__ __forceinline__ float signed_value(float x, const uint8_t * bits, int
 // still indexed in the original matrix's rows.
 __device__ __forceinline__ int output_sign_row(const Mat & m, const FitqSlot & h, int row) {
     const auto * scales = in_signs(h) + h.sign_bytes;
-    return row + int((static_cast<const uint8_t *>(m.aux) - scales) / sizeof(__half));
+    const size_t elem = (h.flags & kFitqFlagSrowF32) ? sizeof(float) : sizeof(__half);
+    return row + int((static_cast<const uint8_t *>(m.aux) - scales) / elem);
+}
+
+__device__ __forceinline__ float load_row_scale(const FitqSlot & h, const void * aux, int row) {
+    if (h.flags & kFitqFlagSrowF32) {
+        return __ldg(static_cast<const float *>(aux) + row);
+    }
+    return __half2float(__ldg(static_cast<const __half *>(aux) + row));
+}
+
+__device__ __forceinline__ void load_row_scales4(const FitqSlot & h, const void * aux, int r0, float (&sc)[4]) {
+    if (h.flags & kFitqFlagSrowF32) {
+        const auto * p = static_cast<const float *>(aux) + r0;
+        sc[0] = __ldg(p + 0);
+        sc[1] = __ldg(p + 1);
+        sc[2] = __ldg(p + 2);
+        sc[3] = __ldg(p + 3);
+    } else {
+        const auto * p = static_cast<const __half *>(aux) + r0;
+        const __half2 h0 = *reinterpret_cast<const __half2 *>(p);
+        const __half2 h1 = *reinterpret_cast<const __half2 *>(p + 2);
+        sc[0] = __low2float(h0);
+        sc[1] = __high2float(h0);
+        sc[2] = __low2float(h1);
+        sc[3] = __high2float(h1);
+    }
 }
 
 // Bit-exact warp-register FWHT for block == 128 (zero branches, zero smem, zero barriers).
@@ -122,6 +148,19 @@ __device__ inline float scaled_dot(const FitqSlot & h, int acc, int total, float
     const int64_t numerator = int64_t(acc) * 256 - int64_t(centre) * total;
     const float scaled_num = __fmul_rn(float(numerator), 1.f / 256.f);
     return __fmul_rn(__fmul_rn(__fmul_rn(scaled_num, step), h.unit), row_scale);
+}
+
+__device__ __forceinline__ float block_scaled_centered(int acc, int sum_a, int c256, float step, bool is_plain8) {
+    if (is_plain8) {
+        return __fmul_rn(float(acc), step);
+    }
+    const int64_t numerator = int64_t(acc) * 256 - int64_t(c256) * int64_t(sum_a);
+    return __fmul_rn(__fmul_rn(float(numerator), 1.f / 256.f), step);
+}
+
+__device__ __forceinline__ float scaled_dot_f(const FitqSlot & h, float acc_f, float row_scale) {
+    if (h.code == 7) return __fmul_rn(acc_f, row_scale);
+    return __fmul_rn(__fmul_rn(acc_f, h.unit), row_scale);
 }
 
 } // namespace tqllm::fitq

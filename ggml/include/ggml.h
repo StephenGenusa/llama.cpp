@@ -279,8 +279,24 @@ extern "C" {
         GGML_TYPE_FTQ_INT8ROW   = 58,
         GGML_TYPE_FTQ_PACKEDROW = 59,
         GGML_TYPE_FTQ_EXPS      = 60,
+        // FITQ 2.0 unified 15-code LUT-free trellis ladder (0.50..6.00 bpw), frozen ids 61..75
+        GGML_TYPE_FTQ_FQ0P5     = 61,
+        GGML_TYPE_FTQ_FQ0P75    = 62,
+        GGML_TYPE_FTQ_FQ1       = 63,
+        GGML_TYPE_FTQ_FQ1P25    = 64,
+        GGML_TYPE_FTQ_FQ1P5     = 65,
+        GGML_TYPE_FTQ_FQ1P75    = 66,
+        GGML_TYPE_FTQ_FQ2       = 67,
+        GGML_TYPE_FTQ_FQ2P5     = 68,
+        GGML_TYPE_FTQ_FQ3       = 69,
+        GGML_TYPE_FTQ_FQ3P5     = 70,
+        GGML_TYPE_FTQ_FQ4       = 71,
+        GGML_TYPE_FTQ_FQ4P5     = 72,
+        GGML_TYPE_FTQ_FQ5       = 73,
+        GGML_TYPE_FTQ_FQ5P5     = 74,
+        GGML_TYPE_FTQ_FQ6       = 75,
         // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
-        // slots above upstream types; type_traits is sized to COUNT (146) with 61..141 unused.
+        // slots above upstream types; type_traits is sized to COUNT (146) with 76..141 unused.
         GGML_TYPE_PQ2_0 = 142,
         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
         GGML_TYPE_PQ1_0  = 144, // Prism-private Q1_0 codec at group 64
@@ -1693,8 +1709,14 @@ extern "C" {
     GGML_API int ggml_trellis_hadfull_m(int64_t len);
 
     // FITQ 64-byte payload header (matches tqllm::FitqMat binary layout)
-    #define GGML_FITQ_MAGIC 0x51544946u // "FITQ"
-    #define GGML_FITQ_CODE_PLAIN8 7
+    #define GGML_FITQ_MAGIC         0x51544946u // "FITQ"
+    #define GGML_FITQ_CODE_PLAIN8   7
+    #define GGML_FITQ_CODE_V2_FIRST 8
+    #define GGML_FITQ_CODE_COUNT    23
+    #define GGML_FITQ_FLAG_ROT_OUT  1u
+    #define GGML_FITQ_FLAG_ROT_IN   2u
+    #define GGML_FITQ_FLAG_SROW_F32 4u  // FITQ 2.0: linear s_row is FP32 (4 * N bytes)
+    #define GGML_FITQ_FLAG_A8_BLK   8u  // FITQ 2.0: block-128 dynamic A8 (block size in reserved[0], 0 => 128)
     struct ggml_fitq_mat {
         uint32_t magic;
         uint8_t  code;
@@ -1715,6 +1737,7 @@ extern "C" {
 
     GGML_API bool ggml_is_fitq_type(enum ggml_type type);
     GGML_API bool ggml_is_fitq_mat_type(enum ggml_type type);
+    GGML_API int  ggml_fitq_type_to_code(enum ggml_type type);
 
     GGML_API struct ggml_tensor * ggml_fitq_mul_mat(
             struct ggml_context * ctx,

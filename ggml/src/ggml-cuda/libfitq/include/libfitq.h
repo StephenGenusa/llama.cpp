@@ -7,9 +7,9 @@
 namespace libfitq {
 
 struct dense_desc {
-    const void * w_data;      // column-tile-major packed streams (t2..t6) or row-major u8 (plain8)
-    const void * meta_data;   // [FitqMat (64B) | in_signs | s_row fp16[N] | out_signs]
-    int          ggml_type;   // GGML_TYPE_FTQ_T2 (50) .. GGML_TYPE_FTQ_PLAIN8 (57)
+    const void * w_data;      // column-tile-major packed streams (t2..t6, fq0p5..fq6) or row-major u8 (plain8)
+    const void * meta_data;   // [FitqMat (64B) | in_signs | s_row (fp16 or fp32)[N] | out_signs]
+    int          ggml_type;   // GGML_TYPE_FTQ_T2..FTQ_PLAIN8 (50..57) or GGML_TYPE_FTQ_FQ0P5..FTQ_FQ6 (61..75)
     int          rows;        // N
     int          cols;        // K
     int          rot_in_log2;

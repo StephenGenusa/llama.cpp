@@ -85,7 +85,8 @@ bool ggml_cuda_fitq_get_rows_supported(const ggml_tensor * op) {
         return false;
     }
     const int32_t K = ggml_get_op_params_i32(op, 0);
-    if (K <= 0 || (w->type == GGML_TYPE_FTQ_PACKEDROW && (K % 32) != 0)) {
+    const int32_t code = ggml_get_op_params_i32(op, 1);
+    if (K <= 0 || (w->type == GGML_TYPE_FTQ_PACKEDROW && ((K % 32) != 0 || ((code == 8 || code == 9) && (K % 64) != 0)))) {
         return false;
     }
     return true;

@@ -15,7 +15,12 @@ using namespace tqllm::fitq;
 
 thread_local std::string g_last_error;
 
-constexpr Mma kMmas[] = { mma_t2, mma_t2p5, mma_t3, mma_t3p5, mma_t4, mma_t5, mma_t6, mma_p8 };
+constexpr Mma kMmas[kFitqCodeCount] = {
+    mma_t2, mma_t2p5, mma_t3, mma_t3p5, mma_t4, mma_t5, mma_t6, mma_p8,
+    mma_fq0p5, mma_fq0p75, mma_fq1, mma_fq1p25, mma_fq1p5, mma_fq1p75,
+    mma_fq2, mma_fq2p5, mma_fq3, mma_fq3p5, mma_fq4, mma_fq4p5,
+    mma_fq5, mma_fq5p5, mma_fq6,
+};
 
 char * align_ptr(char * p, size_t align) {
     const uintptr_t u = reinterpret_cast<uintptr_t>(p);
@@ -35,7 +40,10 @@ Mat make_dense_mat(const dense_desc & d) {
 }
 
 bool use_i8_cublas(const Mat & m, int n) {
-    return block_in(m.layout) > 1 && n >= 64 && (m.rows & 3) == 0 && (m.cols & 3) == 0 &&
+    // cublasLt INT8 GEMM applies a single whole-token scale; reserve it for legacy FITQ v1 trellis codes (t2..t6).
+    // FITQ 2.0 codes (fq0p5..fq6) and plain8 run through fitq_mma_k / p8_gemv which handle block-128 A8 natively.
+    return m.type >= GGML_FITQ_T2 && m.type <= GGML_FITQ_T6 &&
+           block_in(m.layout) > 1 && n >= 64 && (m.rows & 3) == 0 && (m.cols & 3) == 0 &&
            size_t(m.rows) * size_t(m.cols) <= (64ULL << 20);
 }
 
@@ -89,7 +97,8 @@ int dense_matmul_f32(const dense_desc & d, const float * x, float * y, int token
             auto * accum = reinterpret_cast<int *>(p);
             dequant_s8(m, w8, stream);
             const int ldx = act_stride(m.cols);
-            const size_t code = m.type - GGML_FITQ_T2;
+            const int code = fitq_ggml_type_to_code(m.type);
+        if (code < 0 || code >= kFitqCodeCount) throw std::runtime_error("FITQ: invalid dense ggml type");
             for (int b = 0; b < tokens; b += cap) {
                 const int count = std::min(cap, tokens - b);
                 activate(m, x + size_t(b) * m.cols, count, local_act, stream);
@@ -108,7 +117,8 @@ int dense_matmul_f32(const dense_desc & d, const float * x, float * y, int token
         const A8Act local_act = make_act_view(p, m.cols, plan.cap);
         p += fitq_act_buf_bytes(m.cols, plan.cap);
         auto * accum = plan.fused_p8 ? nullptr : reinterpret_cast<int *>(p);
-        const size_t code = m.type - GGML_FITQ_T2;
+        const int code = fitq_ggml_type_to_code(m.type);
+        if (code < 0 || code >= kFitqCodeCount) throw std::runtime_error("FITQ: invalid dense ggml type");
 
         if (plan.use_p8_gemv) {
             activate(m, x, tokens, local_act, stream);

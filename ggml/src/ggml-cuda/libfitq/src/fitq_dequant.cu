@@ -7,15 +7,30 @@ namespace tqllm::fitq {
 namespace {
 
 __device__ uint32_t decoded(const Mat & m, int row, int col) {
-    switch (m.type) {
-        case GGML_FITQ_T2:   return weight4<0>(m, row, col);
-        case GGML_FITQ_T2P5: return weight4<1>(m, row, col);
-        case GGML_FITQ_T3:   return weight4<2>(m, row, col);
-        case GGML_FITQ_T3P5: return weight4<3>(m, row, col);
-        case GGML_FITQ_T4:   return weight4<4>(m, row, col);
-        case GGML_FITQ_T5:   return weight4<5>(m, row, col);
-        case GGML_FITQ_T6:   return weight4<6>(m, row, col);
-        default:           return weight4<7>(m, row, col);
+    switch (fitq_ggml_type_to_code(m.type)) {
+        case  0: return weight4<0>(m, row, col);
+        case  1: return weight4<1>(m, row, col);
+        case  2: return weight4<2>(m, row, col);
+        case  3: return weight4<3>(m, row, col);
+        case  4: return weight4<4>(m, row, col);
+        case  5: return weight4<5>(m, row, col);
+        case  6: return weight4<6>(m, row, col);
+        case  8: return weight4<8>(m, row, col);
+        case  9: return weight4<9>(m, row, col);
+        case 10: return weight4<10>(m, row, col);
+        case 11: return weight4<11>(m, row, col);
+        case 12: return weight4<12>(m, row, col);
+        case 13: return weight4<13>(m, row, col);
+        case 14: return weight4<14>(m, row, col);
+        case 15: return weight4<15>(m, row, col);
+        case 16: return weight4<16>(m, row, col);
+        case 17: return weight4<17>(m, row, col);
+        case 18: return weight4<18>(m, row, col);
+        case 19: return weight4<19>(m, row, col);
+        case 20: return weight4<20>(m, row, col);
+        case 21: return weight4<21>(m, row, col);
+        case 22: return weight4<22>(m, row, col);
+        default: return weight4<7>(m, row, col);
     }
 }
 
@@ -23,7 +38,7 @@ __global__ void fitq_dequant_input_k(Mat m, int block, int tile, int chunks, flo
     extern __shared__ float x[];
     const int row = blockIdx.x / chunks, col0 = (blockIdx.x % chunks) * tile;
     const auto & h = *static_cast<const FitqSlot *>(m.meta);
-    const float scale = __half2float(static_cast<const __half *>(m.aux)[row]);
+    const float scale = load_row_scale(h, m.aux, row);
     for (int i = 4 * threadIdx.x; i < tile; i += 4 * blockDim.x) {
         const uint32_t q = decoded(m, row, col0 + i);
         for (int j = 0; j < 4; ++j) {

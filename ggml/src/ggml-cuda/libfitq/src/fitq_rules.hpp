@@ -40,7 +40,8 @@ constexpr bool act_in_registers(int cols, int block) {
 constexpr size_t fitq_align16(size_t n) { return (n + 15u) & ~size_t(15); }
 
 constexpr size_t fitq_act_buf_bytes(int cols, int cap) {
-    return fitq_align16(size_t(cap) * act_stride(cols) + size_t(cap) * sizeof(float) +
+    return fitq_align16(size_t(cap) * act_stride(cols) +
+                        size_t(cap) * sum_stride(cols) * sizeof(float) +
                         size_t(cap) * sum_stride(cols) * sizeof(int));
 }
 
